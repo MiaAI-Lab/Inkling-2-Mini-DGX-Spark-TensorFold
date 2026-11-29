@@ -48,6 +48,13 @@ License, Version 2.0 ([`LICENSE`](LICENSE)). The image `scripts/prepare.sh` buil
   ([PR #6](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold/pull/6), integrated in patch `0029` with `tf_ck8_128_row_split`),
   and widening prompt chunks from 4,096 to 8,192 rows
   ([PR #7](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold/pull/7), integrated in patch `0030`).
+- **knapcio** ([knapcio](https://github.com/knapcio)): [Inkling-2-Mini-1x-DGX-Spark](https://github.com/knapcio/Inkling-2-Mini-1x-DGX-Spark) (MIT).
+  Patch `0032` embeds the top 65,536 token IDs from its `inkling2-mini-hot-r2.json` hot-vocabulary list (idea from FR-Spec, Zhao et al., 2025),
+  and patches `0031`–`0042` adapt several single-Spark speed levers explored there (multi-stream verify-width capping, block verification,
+  in-kernel relative-position bias, fused loop-gate prefill, and 12-bit `bf16x` target head).
+- **Andy Shu** ([blaesus](https://github.com/blaesus)): [dsgb10](https://github.com/blaesus/dsgb10) / [pico](https://github.com/Picom-code/pico-dgx-ds4)
+  (MIT) lossless 12-bit `bf16x` tiled weight format, used for the target LM head in patch `0042`.
+- **Sun et al.**: "Block Verification Accelerates Speculative Decoding" (ICLR 2025), the algorithm implemented in patches `0033` and `0041`.
 - **[Basalt](https://github.com/jesdga95/basalt)** by [jesdga95](https://github.com/jesdga95): the Blackwell prefill and chunking ideas behind patches
   `0014` and `0015`.
 - **[Zig](https://ziglang.org)** by the Zig Software Foundation and contributors.
