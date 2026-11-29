@@ -2,6 +2,8 @@
 
 <p align="center">
   <sub>by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a></sub>
+  <br>
+  <sub><b>Recipe v3</b> · 2026-11-29 · patches <code>0001</code>–<code>0049</code></sub>
   <br><br>
   <a href="https://github.com/sponsors/MiaAI-Lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Sponsor%20me%20on%20GitHub-181717?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor me on GitHub" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
@@ -48,6 +50,36 @@ structured output and tool calling (`libtfgrammar.so`).
 - **One command:** `./start.sh` downloads the weights, builds the `sm_121` image on the first run and starts the server; `./stop.sh` stops it.
 
 ## Performance
+
+### sparkDash (DFlash2, v3: patches `0001`–`0049`)
+
+Measured with [sparkDash](https://github.com/MiaAI-Lab/sparkDash/) on one **NVIDIA DGX Spark** (GB10, `sm_121`). Settings:
+`Inkling-2-Mini-Derisked`, `CONTEXT=262144`, `PARALLEL=8`, `KV_DTYPE=fp8`, `DRAFTS=1` (`DRAFTER=dflash2`), `TF_INKLING2_ATTN_FP8=1`,
+`TF_INKLING2_PREFILL_TC=1`, `TF_INKLING2_ATTN_FP8_TC=1`.
+
+#### Prefill
+
+| Context | tok/s | TTFT | Prompt tokens |
+| --- | ---: | ---: | ---: |
+| 4k | **6,953.5 tok/s** | 772 ms | 4,128 |
+| 8k | **6,458.4 tok/s** | 1.46 s | 8,225 |
+| 16k | **6,157.6 tok/s** | 2.84 s | 16,414 |
+| 32k | **5,624.8 tok/s** | 5.73 s | 32,802 |
+| 64k | **5,432.9 tok/s** | 12.46 s | 65,568 |
+| 128k | **4,576.9 tok/s** | 28.98 s | 131,107 |
+
+#### Decode (Prose, `temp 0.7` · thinking on · `top_k 20` · DFlash2 drafts)
+
+| Streams | Prose agg | Prose / stream | TTFT |
+| --- | ---: | ---: | ---: |
+| ×1 | **72.5 tok/s** | 72.5 tok/s | 77 ms |
+| ×2 | **99.7 tok/s** | 50.0 tok/s | 322 ms |
+| ×4 | **149.8 tok/s** | 39.2 tok/s | 412 ms |
+| ×8 | **229.9 tok/s** | 30.5 tok/s | 784 ms |
+
+**Derisked vs regular checkpoint:** the 72.5 tok/s single-stream prose figure is reached only with the `Inkling-2-Mini-Derisked`
+checkpoint. The regular upstream `Inkling-2-Mini` checkpoint (`RERISKED=0`) reaches about **69 tok/s** at ×1 prose on the same build
+and settings.
 
 ### v3 (`patches/0001`–`0049`) — Zero Quality Loss
 
