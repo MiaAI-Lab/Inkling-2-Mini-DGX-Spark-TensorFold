@@ -385,6 +385,18 @@ libjpeg-turbo and libwebp, which it builds.
 
 ## Credits
 
+- **Original in v3 (`0038`–`0041`, `0043`–`0049`):** designed and built by **[MiaAI-Lab](https://github.com/MiaAI-Lab)** for this recipe,
+  not borrowed:
+  - `0038` a one-launch sampled verify tail;
+  - `0039` reusable BF16 prompt scratch for FP8 global attention;
+  - `0040` a merged separate-input Q/K/V decode launch;
+  - `0041` full-vocabulary Block Verification for `top_k=0` (Block Verification itself is Sun et al.'s algorithm);
+  - `0043` rank-ordered prompt MoE activations with 128-pair items, and `0044` consistent E2 prompt kernels at every chunk size;
+  - `0045`–`0049` (zero quality loss): native `e4m3x2` widening on narrow FP8 decode tiles, re-timed verify and DFlash2 hold cost tables,
+    3-stage 128×128 FP8 prompt projections (2 CTAs/SM, 0 spills), an uncapped loop-gate register budget, and Prompt MoE V3 tiles;
+  - the native TensorFold implementations of the ideas borrowed in `0031`–`0037` and `0042` (below), including the fix for TensorFold's
+    shared-round backoff found while building `0031`; the exact-law Block Verification unit tests (`mini_bv.zig`); and the zero-quality-loss
+    checks (`tools/exact.py` 6/6, token SHA parity).
 - **Recipe & patches (`0001`–`0003`, `0005`–`0028`):** created and built by **[MiaAI-Lab](https://github.com/MiaAI-Lab)** (Mia's AI Lab). That
   includes:
   - CUDA DSpark and DFlash2 drafting, `--kv-cache fp8`, and decode and prefill kernel optimizations;
@@ -409,6 +421,16 @@ libjpeg-turbo and libwebp, which it builds.
   ([Inkling-2-Mini-NVFP4-DGX-Spark](https://github.com/tonyd2wild/Inkling-2-Mini-NVFP4-DGX-Spark), Apache-2.0): the NVFP4 draft-head copy and
   the lone-stream draft chances calibrated by what landed.
 - **Prefill loop gate fusion, direct plane stores & 8,192-row chunks (`0029`–`0030`):** [plotarmordev](https://github.com/plotarmordev) (PR #6 and PR #7).
+- **Ideas borrowed from [knapcio](https://github.com/knapcio)'s SGLang recipe
+  ([Inkling-2-Mini-1x-DGX-Spark](https://github.com/knapcio/Inkling-2-Mini-1x-DGX-Spark), MIT):** its levers are the ideas behind
+  `0031`–`0037` and `0042`, rebuilt from scratch in TensorFold's engine:
+  - `0031` the DFlash verify-width cap at every stream count;
+  - `0032` its 64K hot-vocabulary list (`inkling2-mini-hot-r2.json`, the top 65,536 token IDs, used as data; the idea is FR-Spec, Zhao et al., 2025);
+  - `0033` block verification on sampled draft steps (the algorithm is Sun et al., ICLR 2025);
+  - `0034` and `0036` in-kernel relative-position bias and 8-warp prompt attention;
+  - `0035` and `0037` the prefill glue fusion, sliding-window prologue and loop-bank hoist;
+  - `0042` the 12-bit `bf16x` target LM head, in [Andy Shu](https://github.com/blaesus)'s [pico](https://github.com/Picom-code/pico-dgx-ds4) format.
+- **Block Verification (`0033`, `0041`):** Sun et al., "Block Verification Accelerates Speculative Decoding" (ICLR 2025).
 - **Model & derivative:** [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) by Thinking Machines;
   `Inkling-2-Mini-Derisked` by Blackfrost.
 - **Runtime dependencies:** [xgrammar](https://github.com/mlc-ai/xgrammar) (`libtfgrammar.so`, Apache-2.0),
