@@ -14,7 +14,7 @@
 Serve **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** on a single **NVIDIA DGX Spark** (GB10, `sm_121`, 128 GB
 unified memory) through an OpenAI-compatible API (plus a `/v1/messages` Messages-format endpoint). It runs [TensorFold](https://github.com/ashhart/TensorFold)'s Zig engine
 (`tensorfold-native`, Jürgen Schmied's Inkling 2 Mini CUDA engine at [PR #4441](https://github.com/ashhart/TensorFold/pull/4441), commit
-`dc2ca8a1`) plus `patches/0001`–`0044` in NVIDIA's PyTorch container. It has native CUDA vision (`inkling2_vision`: PNG, JPEG, WebP) and
+`dc2ca8a1`) plus `patches/0001`–`0049` (**v3**) in NVIDIA's PyTorch container. It has native CUDA vision (`inkling2_vision`: PNG, JPEG, WebP) and
 structured output and tool calling (`libtfgrammar.so`).
 
 - **Model:** a looped mixture of experts.
@@ -49,21 +49,27 @@ structured output and tool calling (`libtfgrammar.so`).
 
 ## Performance
 
-### A-B-B-A (`patches/0001`–`0044` vs `0001`–`0030`, DFlash2)
+### v3 (`patches/0001`–`0049`) — Zero Quality Loss
 
-Measured on one **NVIDIA DGX Spark** (GB10, `sm_121`) with `CONTEXT=262144` (`pre1`) / `65536` (`dec8`), `KV_DTYPE=fp8`, `DRAFTS=1` (`DRAFTER=dflash2`), `TF_INKLING2_ATTN_FP8=1`, `TF_INKLING2_PREFILL_TC=1`, `TF_INKLING2_ATTN_FP8_TC=1`:
+Measured on one **NVIDIA DGX Spark** (GB10, `sm_121`) with `CONTEXT=262144` (`pre1`) / `65536` (`dec8`), `KV_DTYPE=fp8`, `DRAFTS=1` (`DRAFTER=dflash2`), `TF_INKLING2_ATTN_FP8=1`, `TF_INKLING2_PREFILL_TC=1`, `TF_INKLING2_ATTN_FP8_TC=1` (4-arm A-B-B-A):
 
-| Workload | `0001`–`0030` | **`0001`–`0044`** | Gain |
-| --- | ---: | ---: | ---: |
-| Prefill `4k` | 3,929 tok/s | **5,154 tok/s** | **+31.2%** |
-| Prefill `8k` | 3,985 tok/s | **5,393 tok/s** | **+35.3%** |
-| Prefill `32k` | 3,803 tok/s | **5,292 tok/s** | **+39.2%** |
-| Prefill `128k` | 3,030 tok/s | **4,220 tok/s** | **+39.3%** |
-| Decode ×1 (`T=0.7`, `top_k=20`, thinking) | 63.6 tok/s | **72.3 tok/s** | **+13.7%** |
-| Decode ×2 (agg) | 85.2 tok/s | **92.8 tok/s** | **+8.9%** |
-| Decode ×4 (agg) | 121.7 tok/s | **135.6 tok/s** | **+11.4%** |
-| Decode ×8 (agg) | 169.9 tok/s | **193.5 tok/s** | **+13.9%** |
-| Decode ×8 (`T=1.0`, `top_k=0`, thinking) | 153.2 tok/s | **171.1 tok/s** | **+11.7%** |
+| Workload | v1 (`0001`–`0030`) | v2 (`0001`–`0044`) | **v3 (`0001`–`0049`)** | v3 vs v1 |
+| --- | ---: | ---: | ---: | ---: |
+| Prefill `4k` | 3,929 tok/s | 5,186 tok/s | **5,818 tok/s** | **+48.1%** |
+| Prefill `8k` | 3,985 tok/s | 5,472 tok/s | **6,235 tok/s** | **+56.5%** |
+| Prefill `32k` | 3,803 tok/s | 5,317 tok/s | **6,046 tok/s** | **+59.0%** |
+| Prefill `128k` | 3,030 tok/s | 4,221 tok/s | **4,668 tok/s** | **+54.1%** |
+| Decode ×1 (`T=0.7`, `top_k=20`, thinking) | 63.6 tok/s | 72.3 tok/s | **73.9 tok/s** | **+16.2%** |
+| Decode ×2 (agg) | 85.2 tok/s | 92.8 tok/s | **95.7 tok/s** | **+12.3%** |
+| Decode ×4 (agg) | 121.7 tok/s | 135.6 tok/s | **137.1 tok/s** | **+12.7%** |
+| Decode ×8 (agg) | 169.9 tok/s | 193.5 tok/s | **193.5+ tok/s** *(+2.43% fixed-token)* | **+13.9%+** |
+| Decode ×8 (`T=1.0`, `top_k=0`, thinking) | 153.2 tok/s | 171.1 tok/s | **174.3 tok/s** | **+13.8%** |
+
+**Zero quality loss verified (v3):**
+- Every patch in `0045`–`0049` is **bit-identical** (`0045`, `0047`, `0048`, `0049`) or **planner-only** (`0046`), preserving exact greedy outputs and the exact target sampling distribution.
+- **`tools/exact.py` (6/6 PASS):** `bf16` and `fp8` KV cache × pads `0`, `3k`, and `24k` — drafted, `"draft": false`, and concurrent replies match token for token.
+- **Exact-law unit tests (`zig test mini_bv.zig`):** **10/10 PASS** (exact enumeration and Monte Carlo verification of Block Verification & full-vocabulary compressed rows).
+- **Token SHA parity:** bit-identical reply SHAs across `plain1`, `greedy1`, and all `pre4k`–`pre128k` prompts.
 
 ### sparkDash (DFlash2, patches `0001`–`0030`)
 
@@ -286,7 +292,7 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh). Override them fro
 - **Exact serial reference:** `"draft": false` on any request turns drafting off. Drafted replies match `"draft": false` token for token.
 - **Admission:** when all `PARALLEL` slots are full, new requests are rejected rather than queued.
 
-## Patches (`patches/0001`–`0044`)
+## Patches (`patches/0001`–`0049`)
 
 Applied in order onto TensorFold `dc2ca8a1` (PR #4441) by `scripts/prepare.sh`:
 
@@ -306,6 +312,7 @@ Applied in order onto TensorFold `dc2ca8a1` (PR #4441) by `scripts/prepare.sh`:
 | `0031`–`0033` | Decode speculation speedups: calibrated DFlash2 verify widths across all stream counts (`TF_INKLING2_DFLASH2_VCAP`), 64K hot-vocabulary NVFP4 DFlash2 draft head (`TF_INKLING2_DFLASH2_HOTVOCAB`, after knapcio / FR-Spec), and exact Block Verification (Sun et al., ICLR 2025) for sampled DFlash2 drafts (`TF_INKLING2_DFLASH2_BV`) |
 | `0034`–`0037` | Prefill attention & loop-gate speedups: in-kernel relative-position bias (`TF_INKLING2_PROMPT_ATTN_V2`), single-read prompt loop gates (`TF_INKLING2_PREFILL_GLUE_V2`), single-accumulator 8-warp FlashAttention-2 prompt attention with MMA bias and fused sink/gate (`TF_INKLING2_PROMPT_ATTN_FA2`), and tensor-core prompt loop gates & router/conv-tap row dots (`TF_INKLING2_LOOP_TC`, `TF_INKLING2_ROWS_TC`) |
 | `0038`–`0044` | Full-stack decode & prefill polish: one-launch sampled verify tail (`TF_INKLING2_SAMPLED_TAIL_V2`), reusable BF16 prompt scratch for FP8 global attention (`TF_INKLING2_FA2_KV8_EXPAND`), merged separate-input Q/K/V decode launch (`TF_INKLING2_QKV3`), full-vocabulary Block Verification for `top_k=0` (`TF_INKLING2_DFLASH2_BV_FULL`), lossless 12-bit `bf16x` target LM head (`TF_INKLING2_HEAD_BF16X`, after Andy Shu / pico), rank-ordered prompt MoE activations with 128-pair items (`TF_INKLING2_PROMPT_MOE_V2`), and consistent E2 prompt kernels across all prompt chunk sizes |
+| `0045`–`0049` | **v3 (zero quality loss):** native `e4m3x2` widening on `<128`-column FP8 decode tiles (`TF_QMMF_BN64_NAT_E4M3`); re-timed shared verify and DFlash2 hold cost tables (`TF_INKLING2_DFLASH2_PRICING_V2`); 3-stage 48 KiB 128×128 row-scaled FP8 prompt projections unlocking 2 CTAs/SM with 0 spills (`TF_CK8_3STAGE`); uncapped `(256, 1)` loop-gate register budget (`TF_INKLING2_LOOP_TC_R1`); and bit-identical Prompt MoE V3 tiles (`TF_INKLING2_PROMPT_MOE_V3`: async input-scale staging, unified 2-half `cp.async` pipeline, 2 K-steps per barrier, byte-permute FP4 unpack, and fast-path SwiGLU epilogue) |
 
 ## Tools
 
@@ -325,7 +332,7 @@ Applied in order onto TensorFold `dc2ca8a1` (PR #4441) by `scripts/prepare.sh`:
 start.sh      set up (first run) and start the server
 stop.sh       stop it
 scripts/      config.sh, prepare.sh, fetch.sh, banner.sh
-patches/      0001–0044 applied onto TensorFold at TF_REF
+patches/      0001–0049 applied onto TensorFold at TF_REF
 tools/        verification scripts
 CREDITS.md    upstream credits
 NOTICE        third-party notices
