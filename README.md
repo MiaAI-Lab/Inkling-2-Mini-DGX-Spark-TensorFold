@@ -19,6 +19,8 @@ unified memory) through an OpenAI-compatible API (plus a `/v1/messages` Messages
 `dc2ca8a1`) plus `patches/0001`–`0050` (**v3.5**) in NVIDIA's PyTorch container. It has native CUDA vision (`inkling2_vision`: PNG, JPEG, WebP) and
 structured output and tool calling (`libtfgrammar.so`).
 
+> **New in v3.5:** patch `0050`, the stray-call rescue, by professorpalmer ([kintsugi-method](https://github.com/professorpalmer/kintsugi-method/)). When a request declares no tools and the model writes its code as a tool call anyway, you now get it back as code you can run. In long agent tests it went from 3 of 384 checkpoints passing to 130 of 384. Details and results: [docs/patch-0050-stray-call-rescue.md](docs/patch-0050-stray-call-rescue.md).
+
 - **Model:** a looped mixture of experts.
   - 26.4B parameters in total, 3.4B active (~5.4B effective).
   - 24 physical layers; the middle 12 run 3×, so a token takes 48 visits.
