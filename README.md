@@ -282,6 +282,74 @@ Every stream reserves its full `CONTEXT` window at startup. For exact serving:
 - `TF_INKLING2_PREFILL_TC=0` for bf16 prefill experts;
 - `TF_INKLING2_ATTN_FP8_TC=0` for bf16-activation prompt attention projections.
 
+## RTX Spark N1X under WSL2 (Windows)
+
+The recipe also serves on an NVIDIA RTX Spark N1X (sm_121, compute capability 12.1, the same 6144-core Blackwell GPU)
+running Windows with Docker inside WSL2. The image and patches are unchanged; three things differ from a DGX Spark:
+
+- **The GPU's memory is a dedicated carve-out, not Linux RAM.** On a 128 GB N1X, Windows dedicates part of the RAM to the
+  GPU at boot (here 64,000 MiB, `nvidia-smi --query-gpu=memory.total`; CUDA sees a 62.5 GiB pool). The weights and every
+  stream's caches live there, not in WSL's RAM. WSL2's `MemAvailable` describes the VM, so `start.sh` reads the GPU's free
+  memory from `nvidia-smi` when it detects WSL2 (`WSL_DISTRO_NAME` or `microsoft` in `/proc/sys/kernel/osrelease`; force it
+  with `IS_WSL=0|1`).
+- **Unified-memory accounting must be off.** `TENSORFOLD_UNIFIED_HOST_COUNTS=0` makes the engine size from the device's own
+  free memory instead of `/proc/meminfo`.
+- **The engine's free-memory reading is too high under WDDM** (it logged "67.4 GiB left after a 16.0 GiB reserve" on the
+  62.5 GiB pool), so the reserve alone does not bound it. `TENSORFOLD_CUDA_MEMORY_LIMIT_GB` (GiB, despite the name) does:
+  the engine admits weights and stream caches against the cap and refuses to start if they do not fit. Whether the prompt
+  cache counts against the cap was not confirmed, so under WSL2 the prompt cache is also fixed at 4 GiB.
+
+Under WSL2 `scripts/config.sh` defaults to `PARALLEL=4`, `TENSORFOLD_UNIFIED_HOST_COUNTS=0`,
+`TENSORFOLD_CUDA_MEMORY_LIMIT_GB=58`, `TENSORFOLD_MEMORY_RESERVE_GIB=16`, `PROMPT_CACHE_GIB=4` (`--prompt-cache-gib`) and
+`MEM_FLOOR_GIB=2` (GPU memory, checked while loading). Native DGX Spark defaults are unchanged.
+
+**WSL2 setup** (what this was measured on: NVIDIA Windows driver 617.42, WSL kernel 6.18.58.1, Ubuntu 26.04.1,
+Docker Engine 29.9.1 and NVIDIA Container Toolkit 1.20.1 inside WSL):
+
+1. Use the Windows NVIDIA driver only; WSL gets the GPU from it. Check in WSL: `nvidia-smi` lists the N1X and its total.
+2. In the distro, turn on systemd (`/etc/wsl.conf`: `[boot]` `systemd=true`), then install Docker Engine (not Docker
+   Desktop) and the NVIDIA Container Toolkit, and register the runtime:
+   `sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker`.
+   `docker info | grep -i nvidia` must list it (`scripts/prepare.sh` checks the same).
+3. `%UserProfile%\.wslconfig`: `memory=` only bounds CPU-side RAM (ours is `memory=48GB`).
+   `networkingMode=Mirrored` lets Windows reach the server on `localhost:8888`; other machines need a Windows firewall rule.
+4. Keep `MODEL_DIR`, `DRAFTER_DIR` and the kernel cache on the WSL disk (ext4), not under `/mnt/c`.
+5. `./start.sh` as usual. Check `nvidia-smi` and the engine line "4 streams at once, X GiB each" after the first start.
+
+**Sizing.** Every stream reserves its whole window at load: `16,896 B x (CONTEXT + 1,024)` of fp8 caches plus a fixed part a
+stream (sliding rings, conv states, DFlash2's ring). Measured on the N1X at `CONTEXT=262144`: **4.59 GiB a stream** with the C4
+patches (0001-0018) and **4.91 GiB** with v3 (0001-0049), so the fixed part is ~0.45 GiB (C4), more than the ~0.24 GiB in
+`kv_gib`'s comment; `kv_gib` still rounds 262k up to 5 GiB, so `mem_need_gib` stays on the safe side. The engine's `model` line
+includes the streams, and the cap minus that is what is left for the prompt cache:
+
+| Build | `model` (4 x 262k) | a stream | left under a 58 GiB cap | GPU used, 1-stream decode | GPU peak, ~162k-token prompt |
+| --- | --- | --- | --- | --- | --- |
+| C4 (0001-0018) | 41.62 GiB | 4.59 GiB | 16.4 GiB | 49,659 MiB | 53,596 MiB |
+| v3 (0001-0049), `ATTN_FP8_TC=1` | 44.88 GiB | 4.91 GiB | 13.1 GiB | 53,230 MiB | 58,070 MiB |
+
+With v3 that leaves ~5.8 GiB of the 64,000 MiB free at the peak, enough for the Windows desktop; stop the server before
+other large GPU jobs.
+
+**Speed** (one N1X, 4 x 262k, fp8 KV, DFlash2, `TF_INKLING2_ATTN_FP8=1`, `TF_INKLING2_PREFILL_TC=1`, 58 GiB cap, 4 GiB
+prompt cache, 256-token replies, each phase run once while the server was idle, 2026-11-29). The last column is the same v3
+build serving day to day:
+
+| | C4 | v3, `ATTN_FP8_TC=0` | v3, `ATTN_FP8_TC=1` | v3, `ATTN_FP8_TC=1` (second run) |
+| --- | --- | --- | --- | --- |
+| decode, 1 stream (tok/s, wall) | 65.9 | 61.0 | 68.9 | 61.6 |
+| decode, 2 streams (total) | 81.6 | 93.7 | 87.8 | 90.3 |
+| decode, 3 streams (total) | 90.2 | 105.8 | 114.8 | 111.3 |
+| decode, 4 streams (total) | 112.0 | 128.8 | 129.9 | 117.3 |
+| prefill, ~5.5k tokens (tok/s) | 3,231 | 4,926 | 5,638 | 5,520 |
+| prefill, ~46.6k tokens | 2,979 | 4,915 | 5,592 | 5,538 |
+| time to first token, ~46.6k tokens | 15.7 s | 9.5 s | 8.3 s | 8.4 s |
+| prefill, ~162k tokens | 1,955 | 3,512 | 3,894 | 3,675 |
+| time to first token, ~162k tokens | 82.9 s | 46.2 s | 41.7 s | 44.1 s |
+
+Decode moves several tok/s run to run with the drafter's acceptance (compare the two `ATTN_FP8_TC=1` columns); prefill
+repeats within ~1-6%. A 10-prompt greedy spot check gave the same final answers with `ATTN_FP8_TC=0` and `1` (needles at
+30k and 119k tokens, tool calls); the reasoning text differed on the long prompts.
+
 ## Configuration
 
 All defaults live in [`scripts/config.sh`](scripts/config.sh). Override them from the environment (`PARALLEL=4 ./start.sh restart`) or from
@@ -304,7 +372,11 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh). Override them fro
 | `TEMPERATURE` / `TOP_P` / `TOP_K` | `1.0` / `1.0` / `0` | default sampling (a request's own values win) |
 | `MAX_TOKENS` | `32768` | reply budget when a request sets none |
 | `PORT` / `HOST` | `8888` / `0.0.0.0` | API listen address |
-| `TENSORFOLD_MEMORY_RESERVE_GIB` | `9` | memory kept free when sizing the KV and prompt-cache pool |
+| `TENSORFOLD_MEMORY_RESERVE_GIB` | `9` (`16` under WSL2) | memory kept free when sizing the KV and prompt-cache pool |
+| `IS_WSL` | detected | `1` uses the WSL2 / RTX Spark N1X defaults (GPU memory checks, cap, 4 streams); `0` the DGX Spark ones |
+| `TENSORFOLD_CUDA_MEMORY_LIMIT_GB` | unset (`58` under WSL2) | cap in GiB on what the engine holds |
+| `TENSORFOLD_UNIFIED_HOST_COUNTS` | engine default (`0` under WSL2) | `0` sizes from the GPU's own free memory |
+| `PROMPT_CACHE_GIB` | unset: the engine sizes it (`4` under WSL2) | `--prompt-cache-gib` |
 | `TF_INKLING2_ATTN_FP8` | `1` | FP8 attention projections (`0` for exact bf16) |
 | `TF_INKLING2_PREFILL_TC` | `1` | Blackwell native FP4/MXFP8 prefill tensor cores (`0` for exact bf16 MMA) |
 | `TF_INKLING2_ATTN_FP8_TC` | `1` | FP8 tensor-core prompt attention projections (`0` for exact bf16 activations; decode stays bf16) |

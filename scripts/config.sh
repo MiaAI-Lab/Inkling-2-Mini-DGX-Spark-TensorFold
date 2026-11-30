@@ -71,9 +71,15 @@ SERVED_NAME="${SERVED_NAME:-$MODEL_LABEL}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"
 CONTEXT="${CONTEXT:-262144}"
-# 8 full windows at fp8 KV for both checkpoints. (The Derisked kit's vLLM command leaves its KV cache at "auto", bf16:
+# WSL2 (Windows hosts such as an RTX Spark N1X): the GPU's memory is a dedicated carve-out that Windows sets aside, not the
+# WSL VM's RAM, so MemAvailable says nothing about it. IS_WSL=1 switches the memory defaults below to the GPU's own numbers.
+if [[ -z "${IS_WSL:-}" ]]; then
+  IS_WSL=0
+  if [[ -n "${WSL_DISTRO_NAME:-}" ]] || grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then IS_WSL=1; fi
+fi
+# 8 full windows at fp8 KV for both checkpoints (4 under WSL2: the N1X's 64 GB carve-out holds 4 x 262k with a 58 GiB cap). (The Derisked kit's vLLM command leaves its KV cache at "auto", bf16:
 # KV_DTYPE=bf16 PARALLEL=4 serves that; fp8 is this deployment's choice.)
-PARALLEL="${PARALLEL:-8}"
+if [[ "$IS_WSL" == 1 ]]; then PARALLEL="${PARALLEL:-4}"; else PARALLEL="${PARALLEL:-8}"; fi
 MAX_TOKENS="${MAX_TOKENS:-32768}"
 # DRAFTS=1 drafts with DRAFTER; 0 passes --no-drafts.
 DRAFTS="${DRAFTS:-1}"
@@ -111,7 +117,20 @@ REASONING_EFFORT="${REASONING_EFFORT:-}"
 TEMPERATURE="${TEMPERATURE:-1.0}"
 TOP_P="${TOP_P:-1.0}"
 TOP_K="${TOP_K:-0}"
-export TENSORFOLD_MEMORY_RESERVE_GIB="${TENSORFOLD_MEMORY_RESERVE_GIB:-9}"
+# (WSL2: 16, the value the RTX Spark N1X numbers in the README were measured with.)
+if [[ "$IS_WSL" == 1 ]]; then export TENSORFOLD_MEMORY_RESERVE_GIB="${TENSORFOLD_MEMORY_RESERVE_GIB:-16}"
+else export TENSORFOLD_MEMORY_RESERVE_GIB="${TENSORFOLD_MEMORY_RESERVE_GIB:-9}"; fi
+# WSL2: the engine's unified-memory accounting counts host RAM the GPU cannot use there. TENSORFOLD_UNIFIED_HOST_COUNTS=0
+# sizes from the device's own free memory, and TENSORFOLD_CUDA_MEMORY_LIMIT_GB (GiB) caps what the engine holds (weights,
+# every stream's window and the prompt cache) so the Windows desktop keeps the rest of the carve-out. 58 fits a 64,000 MiB
+# carve-out with ~5.8 GiB still free at the peak of a 162k-token prompt (measured, 4 x 262k, v3 build, 4 GiB prompt cache).
+if [[ "$IS_WSL" == 1 ]]; then
+  export TENSORFOLD_UNIFIED_HOST_COUNTS="${TENSORFOLD_UNIFIED_HOST_COUNTS:-0}"
+  export TENSORFOLD_CUDA_MEMORY_LIMIT_GB="${TENSORFOLD_CUDA_MEMORY_LIMIT_GB:-58}"
+fi
+# --prompt-cache-gib when set. Unset natively (the engine gives the cache what is left); 4 under WSL2, the size the N1X
+# numbers were measured with, because whether the cap above also bounds the prompt cache is not confirmed.
+if [[ "$IS_WSL" == 1 ]]; then PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-4}"; else PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-}"; fi
 
 # The target's attention caches: bf16 (exact, the default) or fp8 (`--kv-cache fp8`: e4m3 codes with a scale a position and
 # key head, about half the bytes; lossy, so a reply can differ from the bf16 one). The drafter's own caches stay bf16.
@@ -152,7 +171,18 @@ mem_need_gib() {
   echo $(( WEIGHTS_GIB + PARALLEL * $(kv_gib "$ctx") + 4 + MEM_FLOOR_GIB ))
 }
 MEM_NEED_GIB="${MEM_NEED_GIB:-}"
-MEM_FLOOR_GIB="${MEM_FLOOR_GIB:-$TENSORFOLD_MEMORY_RESERVE_GIB}"
+# Under WSL2 the floor is GPU memory left free while loading; a loaded 4 x 262k v3 server leaves ~10 GiB of a 64,000 MiB
+# carve-out free when idle (~5.8 GiB at a 162k-token prompt), so the floor there is small.
+if [[ "$IS_WSL" == 1 ]]; then MEM_FLOOR_GIB="${MEM_FLOOR_GIB:-2}"; else MEM_FLOOR_GIB="${MEM_FLOOR_GIB:-$TENSORFOLD_MEMORY_RESERVE_GIB}"; fi
+# Memory a start can use, in GiB: MemAvailable natively; the GPU's free memory (nvidia-smi) under WSL2.
+mem_avail_gib() {
+  if [[ "$IS_WSL" == 1 ]] && command -v nvidia-smi >/dev/null; then
+    nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | awk 'NR == 1 {print int($1 / 1024)}'
+  else
+    awk '/^MemAvailable:/ {print int($2 / 1048576)}' /proc/meminfo   # not free(1): its row labels are translated
+  fi
+}
+mem_avail_label() { if [[ "$IS_WSL" == 1 ]]; then echo "GPU free, nvidia-smi"; else echo MemAvailable; fi; }
 
 KERNEL_CACHE="${KERNEL_CACHE:-$HOME/.cache/tensorfold-inkling2}"
 STATE_DIR="${STATE_DIR:-$HOME/.local/state/inkling2-mini-tf}"
