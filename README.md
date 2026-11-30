@@ -16,7 +16,7 @@
 Serve **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** on a single **NVIDIA DGX Spark** (GB10, `sm_121`, 128 GB
 unified memory) through an OpenAI-compatible API (plus a `/v1/messages` Messages-format endpoint). It runs [TensorFold](https://github.com/ashhart/TensorFold)'s Zig engine
 (`tensorfold-native`, Jürgen Schmied's Inkling 2 Mini CUDA engine at [PR #4441](https://github.com/ashhart/TensorFold/pull/4441), commit
-`dc2ca8a1`) plus `patches/0001`–`0050` (**v3.5**) in NVIDIA's PyTorch container. It has native CUDA vision (`inkling2_vision`: PNG, JPEG, WebP) and
+`dc2ca8a1`) plus `patches/0001`–`0050` (**v3.5**) and `0051`–`0060` in NVIDIA's PyTorch container. It has native CUDA vision (`inkling2_vision`: PNG, JPEG, WebP) and
 structured output and tool calling (`libtfgrammar.so`).
 
 > **New in v3.5:** patch `0050`, the stray-call rescue, by professorpalmer ([kintsugi-method](https://github.com/professorpalmer/kintsugi-method/)). When a request declares no tools and the model writes its code as a tool call anyway, you now get it back as code you can run. In long agent tests it went from 3 of 384 checkpoints passing to 130 of 384. Details and results: [docs/patch-0050-stray-call-rescue.md](docs/patch-0050-stray-call-rescue.md).
@@ -193,6 +193,25 @@ Prefill doesn't depend on the drafter.
 - **Vision** (live image, `VISION=1`): **PASS**. Three PNGs drafted equal `"draft": false`, and 4 requests at once equal serial ones.
 - Startup smoke test and the Derisked readiness check: **PASS**.
 
+**Patches `0001`–`0060`** (the image `scripts/prepare.sh` built from them), exact settings (`KV_DTYPE=bf16`,
+`TF_INKLING2_ATTN_FP8=0`, `TF_INKLING2_PREFILL_TC=0`, `TF_INKLING2_ATTN_FP8_TC=0`), `PARALLEL=8`:
+
+- **Default drafter (DFlash2), `CONTEXT=131072`:** `tools/exact.py` **PASS** at pads 0 and 3k (716 / 692 drafts accepted);
+  `logprobs` on completions (`logprobs: 5`) and chat (`top_logprobs: 3`, greedy and sampled) **PASS**; the per-depth counters of a
+  reply equal the `/metrics` deltas; `tools/prompt_reuse.py` 12k × 3 **PASS** (98.7% resumed). With `TF_INKLING2_RESUME_TRACE=1`,
+  the six 3k repeats and all three follow-ups drafted from their slot's kept DFlash2 ring (`0059`); prefixes shorter than 64
+  rows start cold.
+- **DFlash2 with `SHARED_KV=1`, `CONTEXT=262144`, `--prompt-cache-gib 20`:** `tools/exact.py` **PASS** at pad 3k (693 accepted);
+  logprobs **PASS**; `tools/prompt_reuse.py 12000 3 --other` **PASS**, and the three follow-ups drafted from their kept
+  DFlash2 ring although another conversation with the same system prompt ran in between (`0059`).
+- **`DRAFTER=hybrid SHARED_KV=1`, `CONTEXT=262144`, `--prompt-cache-gib 20`:** `tools/exact.py` **PASS** at pads 0 (DFlash2)
+  and 3k (DSpark) (723 / 544 drafts accepted); logprobs **PASS**; `tools/prompt_reuse.py 12000 3 --other` **PASS**, the
+  long follow-ups resumed DSpark's context from the stash (`0056`, `0058`).
+- **The defaults** (`KV_DTYPE=fp8`, `TF_INKLING2_ATTN_FP8=1`, `TF_INKLING2_PREFILL_TC=1`, `TF_INKLING2_ATTN_FP8_TC=1`, DFlash2,
+  `CONTEXT=262144`): `tools/exact.py` **PASS** at pads 0 and 3k; logprobs **PASS**; greedy replies (1 and 8 at once, 512 tokens)
+  have the same text as those of the `0001`–`0050` image, at the same decode speed (one stream 72.7 / 72.0 / 71.9 tok/s, eight
+  186.2 / 187.9 / 186.7 tok/s aggregate; this image / `0001`–`0050` / this image).
+
 **DSpark (patches `0001`–`0017`)**, the same defaults:
 
 - **`tools/exact.py`** (pads 0, 3k and 24k): **PASS**. Every prompt matches across serial drafted, `"draft": false` and 6-way concurrent replies
@@ -276,7 +295,8 @@ On a 128 GB DGX Spark with the defaults (`CONTEXT=262144`, `PARALLEL=8`, `KV_DTY
 - **`DRAFTER=dspark`:** `1.54 GiB` of drafter weights and `5.56 GiB` a stream, because DSpark's global layer keeps a bf16 K/V row for every
   position in the window. That leaves a 16.0 GiB prompt cache.
 
-Every stream reserves its full `CONTEXT` window at startup. For exact serving:
+Every stream reserves its full `CONTEXT` window at startup, unless `SHARED_KV=1` (`KV_DTYPE=bf16`): then a request leases its window's pages
+as it needs them and waits when the pool is full, which serves 8 × 262,144 bf16 windows with a 20 GiB prompt cache. For exact serving:
 - `KV_DTYPE=bf16` (with, say, `PARALLEL=4`) for bf16 KV caches;
 - `TF_INKLING2_ATTN_FP8=0` for bf16 attention projections;
 - `TF_INKLING2_PREFILL_TC=0` for bf16 prefill experts;
@@ -295,7 +315,8 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh). Override them fro
 | `CONTEXT` | `262144` | prompt + reply window a stream (up to `1048576`) |
 | `KV_DTYPE` | `fp8` | target KV cache: `fp8` or `bf16` (exact) |
 | `DRAFTS` | `1` | `1`: draft with `DRAFTER`; `0`: `--no-drafts` |
-| `DRAFTER` | `dflash2` | `dflash2`: the DFlash2 draft model (`--drafter /models/draft`); `dspark`: the checkpoint's DSpark head (`--drafter /models/ink`) |
+| `DRAFTER` | `dflash2` | `dflash2`: the DFlash2 draft model (`--drafter /models/draft`); `dspark`: the checkpoint's DSpark head (`--drafter /models/ink`); `hybrid`: DFlash2 below 2,048 prompt tokens, DSpark from there (`0060`) |
+| `SHARED_KV` | `0` | `1` (with `KV_DTYPE=bf16`): caches on pages leased per request (`0057`, and DSpark's global ring with `0058`), so `PARALLEL` × `CONTEXT` may exceed memory; pass `--prompt-cache-gib` |
 | `DRAFTER_DIR` | `$HOME/models/hf/Inkling-2-Mini-DFlash2` | DFlash2 folder (auto-fetched), mounted read-only at `/models/draft` |
 | `VISION` | `1` | `1`: Inkling 2 vision tower (`--vision`, ~0.59 GiB, PNG/JPEG/WebP); `0`: text only |
 | `VISION_URLS` | `0` | `1`: also fetch http(s) image URLs (`--vision-urls`); `data:` URLs always work |
@@ -326,7 +347,7 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh). Override them fro
 - **Exact serial reference:** `"draft": false` on any request turns drafting off. Drafted replies match `"draft": false` token for token.
 - **Admission:** when all `PARALLEL` slots are full, new requests are rejected rather than queued.
 
-## Patches (`patches/0001`–`0050`)
+## Patches (`patches/0001`–`0060`)
 
 Applied in order onto TensorFold `dc2ca8a1` (PR #4441) by `scripts/prepare.sh`:
 
@@ -348,6 +369,18 @@ Applied in order onto TensorFold `dc2ca8a1` (PR #4441) by `scripts/prepare.sh`:
 | `0038`–`0044` | Full-stack decode & prefill polish: one-launch sampled verify tail (`TF_INKLING2_SAMPLED_TAIL_V2`), reusable BF16 prompt scratch for FP8 global attention (`TF_INKLING2_FA2_KV8_EXPAND`), merged separate-input Q/K/V decode launch (`TF_INKLING2_QKV3`), full-vocabulary Block Verification for `top_k=0` (`TF_INKLING2_DFLASH2_BV_FULL`), lossless 12-bit `bf16x` target LM head (`TF_INKLING2_HEAD_BF16X`, after Andy Shu / pico), rank-ordered prompt MoE activations with 128-pair items (`TF_INKLING2_PROMPT_MOE_V2`), and consistent E2 prompt kernels across all prompt chunk sizes |
 | `0045`–`0049` | **v3 (zero quality loss):** native `e4m3x2` widening on `<128`-column FP8 decode tiles (`TF_QMMF_BN64_NAT_E4M3`); re-timed shared verify and DFlash2 hold cost tables (`TF_INKLING2_DFLASH2_PRICING_V2`); 3-stage 48 KiB 128×128 row-scaled FP8 prompt projections unlocking 2 CTAs/SM with 0 spills (`TF_CK8_3STAGE`); uncapped `(256, 1)` loop-gate register budget (`TF_INKLING2_LOOP_TC_R1`); and bit-identical Prompt MoE V3 tiles (`TF_INKLING2_PROMPT_MOE_V3`: async input-scale staging, unified 2-half `cp.async` pipeline, 2 K-steps per barrier, byte-permute FP4 unpack, and fast-path SwiGLU epilogue) |
 | `0050` | **v3.5, stray-call rescue** (by professorpalmer, see [docs](docs/patch-0050-stray-call-rescue.md)): on requests that declare no tools, a reply that writes a tool-call block is returned as a fenced code block (or a one-line note when it has no code) instead of glued text. Reader-side only, no tokens change. On by default; `TF_INKLING2_STRAY_CALLS=0` restores the old behaviour. `TF_INKLING2_IMPLICIT_CODE_TOOL=1` (off) adds a generic python tool to such prompts |
+| `0051` | Test fix: `kernels_test.zig` builds the `Kernels` fixture with the fields `0005`, `0011`, `0024`, `0028`, `0034`, `0036` and `0039` added, so `zig build test-inkling2-cuda-host` compiles again |
+| `0052` | Per-depth draft counters: each reply's `speculative.offered_by_depth` / `accepted_by_depth` and `/metrics` `tensorfold:spec_decode_num_{offered,accepted}_tokens_per_pos_total{position}` |
+| `0053` | OpenAI `logprobs` / `top_logprobs` on `/v1/completions` and chat: the first token's row and every verify row from the forward's FP32 logits (a logprob round skips the lazy head and `0038`'s bf16-only head), with `--drafter` too |
+| `0054` | DSpark decode kernels, exact: attention keys in up to 32 chunks a call, the vocabulary step finishing each stream on its own lane, a warp a query row |
+| `0055` | Opt-in prompt scheduling: `TENSORFOLD_PREFILL_SHORT_ROWS` (the short-prompt threshold, default 512 rows) and `TENSORFOLD_PREFILL_SHORT_BURST` (short prompts a visit) |
+| `0056` | DSpark keeps a released stream's context, and stashes released contexts (`TF_INKLING2_DRAFT_STASH_MIB`, default 512), so a prompt resumed from the prompt cache drafts warm (`TF_INKLING2_DRAFT_KEEP=0` for the old path, `TF_INKLING2_RESUME_TRACE=1` logs each resume) |
+| `0057` | Shared KV (`TF_INKLING2_SHARED_KV=1`, bf16 KV): the 8 whole-cache visits on 2 MiB VMM pages leased per request from one ledger with the prompt cache, a read-only zero page under unwritten rows, snapshots sharing whole pages; 8 × 262,144 bf16 windows with a 20 GiB prompt cache |
+| `0058` | With shared KV, DSpark's global ring on leased pages too (`TF_INKLING2_DRAFT_PAGES=1`), mapped a lease quantum at a time; one drafter stash arena (`mini_stash.zig`) |
+| `0059` | DFlash2 keeps a released stream's ring: a prompt resumed from the prompt cache whose new rows do not fill the 2,048-row window attends its kept context instead of drafting cold (`TF_INKLING2_DRAFT_KEEP=0` for the old path) |
+| `0060` | Optional combined drafter (`DRAFTER=hybrid`, i.e. `TF_INKLING2_DSPARK_DIR` with a DFlash2 `--drafter`): DFlash2 for prompts below `TF_INKLING2_DFLASH2_MAX_PROMPT` (2,048) tokens, DSpark from there; a resumed prompt follows the drafter that holds its context; DFlash2's chances (with `0031`'s lone hold rule) apply only to a step whose one stream drafts with DFlash2 (lanes `Facts.chances_lone`); DFlash2's sampled windows take `0033`'s block verification; no prompt trim (`0020`), as DSpark reads every prompt row |
+
+Any one of `0051`–`0057` and `0059`–`0060` can be left out and the rest still apply, except that `0058` needs `0056` and `0057`, and `0060` needs `0052` and `0056`–`0059`.
 
 
 ### v3.5 (`0050`): stray-call rescue
@@ -378,7 +411,7 @@ How it works, the switches, all results and the caveats are in **[docs/patch-005
 start.sh      set up (first run) and start the server
 stop.sh       stop it
 scripts/      config.sh, prepare.sh, fetch.sh, banner.sh
-patches/      0001–0050 applied onto TensorFold at TF_REF
+patches/      0001–0060 applied onto TensorFold at TF_REF
 tools/        verification scripts
 CREDITS.md    upstream credits
 NOTICE        third-party notices
