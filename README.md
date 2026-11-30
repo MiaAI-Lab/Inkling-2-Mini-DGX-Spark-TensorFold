@@ -3,7 +3,7 @@
 <p align="center">
   <sub>by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a></sub>
   <br>
-  <sub><b>Recipe v3</b> · 2026-11-29 · patches <code>0001</code>–<code>0049</code></sub>
+  <sub><b>Recipe v3.5</b> · 2026-11-30 · patches <code>0001</code>–<code>0050</code></sub>
   <br><br>
   <a href="https://github.com/sponsors/MiaAI-Lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Sponsor%20me%20on%20GitHub-181717?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor me on GitHub" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
@@ -16,7 +16,7 @@
 Serve **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** on a single **NVIDIA DGX Spark** (GB10, `sm_121`, 128 GB
 unified memory) through an OpenAI-compatible API (plus a `/v1/messages` Messages-format endpoint). It runs [TensorFold](https://github.com/ashhart/TensorFold)'s Zig engine
 (`tensorfold-native`, Jürgen Schmied's Inkling 2 Mini CUDA engine at [PR #4441](https://github.com/ashhart/TensorFold/pull/4441), commit
-`dc2ca8a1`) plus `patches/0001`–`0049` (**v3**) in NVIDIA's PyTorch container. It has native CUDA vision (`inkling2_vision`: PNG, JPEG, WebP) and
+`dc2ca8a1`) plus `patches/0001`–`0050` (**v3.5**) in NVIDIA's PyTorch container. It has native CUDA vision (`inkling2_vision`: PNG, JPEG, WebP) and
 structured output and tool calling (`libtfgrammar.so`).
 
 - **Model:** a looped mixture of experts.
@@ -324,7 +324,7 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh). Override them fro
 - **Exact serial reference:** `"draft": false` on any request turns drafting off. Drafted replies match `"draft": false` token for token.
 - **Admission:** when all `PARALLEL` slots are full, new requests are rejected rather than queued.
 
-## Patches (`patches/0001`–`0049`)
+## Patches (`patches/0001`–`0050`)
 
 Applied in order onto TensorFold `dc2ca8a1` (PR #4441) by `scripts/prepare.sh`:
 
@@ -345,6 +345,18 @@ Applied in order onto TensorFold `dc2ca8a1` (PR #4441) by `scripts/prepare.sh`:
 | `0034`–`0037` | Prefill attention & loop-gate speedups: in-kernel relative-position bias (`TF_INKLING2_PROMPT_ATTN_V2`), single-read prompt loop gates (`TF_INKLING2_PREFILL_GLUE_V2`), single-accumulator 8-warp FlashAttention-2 prompt attention with MMA bias and fused sink/gate (`TF_INKLING2_PROMPT_ATTN_FA2`), and tensor-core prompt loop gates & router/conv-tap row dots (`TF_INKLING2_LOOP_TC`, `TF_INKLING2_ROWS_TC`) |
 | `0038`–`0044` | Full-stack decode & prefill polish: one-launch sampled verify tail (`TF_INKLING2_SAMPLED_TAIL_V2`), reusable BF16 prompt scratch for FP8 global attention (`TF_INKLING2_FA2_KV8_EXPAND`), merged separate-input Q/K/V decode launch (`TF_INKLING2_QKV3`), full-vocabulary Block Verification for `top_k=0` (`TF_INKLING2_DFLASH2_BV_FULL`), lossless 12-bit `bf16x` target LM head (`TF_INKLING2_HEAD_BF16X`, after Andy Shu / pico), rank-ordered prompt MoE activations with 128-pair items (`TF_INKLING2_PROMPT_MOE_V2`), and consistent E2 prompt kernels across all prompt chunk sizes |
 | `0045`–`0049` | **v3 (zero quality loss):** native `e4m3x2` widening on `<128`-column FP8 decode tiles (`TF_QMMF_BN64_NAT_E4M3`); re-timed shared verify and DFlash2 hold cost tables (`TF_INKLING2_DFLASH2_PRICING_V2`); 3-stage 48 KiB 128×128 row-scaled FP8 prompt projections unlocking 2 CTAs/SM with 0 spills (`TF_CK8_3STAGE`); uncapped `(256, 1)` loop-gate register budget (`TF_INKLING2_LOOP_TC_R1`); and bit-identical Prompt MoE V3 tiles (`TF_INKLING2_PROMPT_MOE_V3`: async input-scale staging, unified 2-half `cp.async` pipeline, 2 K-steps per barrier, byte-permute FP4 unpack, and fast-path SwiGLU epilogue) |
+| `0050` | **v3.5, stray-call rescue** (by professorpalmer, see [docs](docs/patch-0050-stray-call-rescue.md)): on requests that declare no tools, a reply that writes a tool-call block is returned as a fenced code block (or a one-line note when it has no code) instead of glued text. Reader-side only, no tokens change. On by default; `TF_INKLING2_STRAY_CALLS=0` restores the old behaviour. `TF_INKLING2_IMPLICIT_CODE_TOOL=1` (off) adds a generic python tool to such prompts |
+
+
+### v3.5 (`0050`): stray-call rescue
+
+v3.5 adds one patch, contributed by **professorpalmer** ([kintsugi-method](https://github.com/professorpalmer/kintsugi-method/)). When a request declares no tools, Inkling 2 Mini sometimes writes its code as a tool-call block, and a client that runs code fences finds nothing to run. `0050` changes only how the finished reply is rendered: the code comes back as a fenced block, so the work is not lost. The model, tokens and speed are unchanged, and requests that declare tools are untouched. It is on by default; `TF_INKLING2_STRAY_CALLS=0` turns it off.
+
+On one GB10, sampled, no tools declared: short agent tasks went from 76% to 95% and from 91% to 99%, and in long sessions 3 of 384 checkpoints passed without the patch against 130 of 384 with it. It fixes the output, not the habit, so most long-session checkpoints still fail.
+
+How it works, the switches, all results and the caveats are in **[docs/patch-0050-stray-call-rescue.md](docs/patch-0050-stray-call-rescue.md)**.
+
+![Patch 0050 with and without](docs/patch-0050-impact.png)
 
 ## Tools
 
@@ -364,7 +376,7 @@ Applied in order onto TensorFold `dc2ca8a1` (PR #4441) by `scripts/prepare.sh`:
 start.sh      set up (first run) and start the server
 stop.sh       stop it
 scripts/      config.sh, prepare.sh, fetch.sh, banner.sh
-patches/      0001–0049 applied onto TensorFold at TF_REF
+patches/      0001–0050 applied onto TensorFold at TF_REF
 tools/        verification scripts
 CREDITS.md    upstream credits
 NOTICE        third-party notices
@@ -397,6 +409,7 @@ libjpeg-turbo and libwebp, which it builds.
   - the native TensorFold implementations of the ideas borrowed in `0031`–`0037` and `0042` (below), including the fix for TensorFold's
     shared-round backoff found while building `0031`; the exact-law Block Verification unit tests (`mini_bv.zig`); and the zero-quality-loss
     checks (`tools/exact.py` 6/6, token SHA parity).
+- **Stray-call rescue (`0050`, v3.5):** designed and built by **professorpalmer** ([kintsugi-method](https://github.com/professorpalmer/kintsugi-method/)); tested and added to the recipe by [MiaAI-Lab](https://github.com/MiaAI-Lab).
 - **Recipe & patches (`0001`–`0003`, `0005`–`0028`):** created and built by **[MiaAI-Lab](https://github.com/MiaAI-Lab)** (Mia's AI Lab). That
   includes:
   - CUDA DSpark and DFlash2 drafting, `--kv-cache fp8`, and decode and prefill kernel optimizations;
