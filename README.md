@@ -261,6 +261,40 @@ curl -s http://<spark-address>:8888/health
 - `DRY_RUN=1 ./start.sh` prints the `docker run` command without changing anything.
 - Extra arguments pass straight to `tensorfold-native serve` (`./start.sh restart --context 131072`).
 
+## Native Windows (RTX Spark N1X)
+
+`windows\` builds and serves the same engine natively on Windows 11 on ARM (an NVIDIA RTX Spark N1X, `sm_121` like
+GB10), without Docker or WSL: TensorFold at `TF_REF` plus `patches\*.patch`, compiled with Zig and MSVC. The pins come
+from `scripts/config.sh` and `scripts/fetch.sh`. Patches `0051` and `0052` are what Windows needs: the timing reads
+in `mini_backend.zig`, `mini_dflash.zig` and `mini_dspark.zig` go through TensorFold's `sys.c` (the UCRT has no
+`clock_gettime`), and the DXGI adapter listing in `device/read.zig` gets the `@alignCast` that ARM64 function pointers
+need. On Linux neither changes anything.
+
+You need, once:
+- **Visual Studio Build Tools 2022** with the C++ workload and the ARM64 tools; open PowerShell with its environment
+  (`vcvarsall.bat arm64`).
+- **Zig 0.17.0** (`zig-aarch64-windows`), **Git**, and **CUDA 13.2 or newer** for Windows on ARM (`nvcc`; 13.2 for the
+  native FP4/FP8 decode, `-Dnative-fp-decode`), on `PATH`.
+- About 30 GB on disk (checkpoint, draft model, build).
+
+```powershell
+.\windows\build.ps1                 # TensorFold + patches -> work\tensorfold\native\bin\tensorfold-native.exe
+.\windows\fetch.ps1                 # checkpoint (pinned, SHA-256 checked); -Dir to put it elsewhere
+.\windows\fetch.ps1 -Drafter        # DFlash2 draft model
+.\windows\start.ps1                 # http://127.0.0.1:8888/v1; -Model / -Drafter for other folders
+.\windows\stop.ps1
+```
+
+- **Memory:** `start.ps1` defaults to 2 streams of 32,768 tokens with fp8 KV, for a 64 GB laptop with ~40 GB for the
+  GPU (the display takes some of it). Raise `-Parallel` / `-Context` when `nvidia-smi` shows room.
+- **Images** (`--vision`) need `cublasLt64_13.dll` (NVIDIA's CUDA 13 `libcublas` for Windows on ARM, not part of the
+  driver) on `PATH`; without it `start.ps1` says so and starts text-only.
+- **Not on Windows yet:** WebP images (PNG works; JPEG with `turbojpeg.dll` in `work\tensorfold\native\lib`), and
+  structured output unless you build `tfgrammar.dll` with `-Xgrammar <xgrammar v0.2.8 checkout>`.
+- **Laptops:** on battery Windows slows the GPU a lot (1.5–2.3× slower rounds measured with another TensorFold engine on
+  an N1X); measure plugged in.
+- Keep the patches' LF line endings (`.gitattributes` does this for a fresh clone), or `git apply` refuses them.
+
 ## KV cache & memory budget
 
 On a 128 GB DGX Spark with the defaults (`CONTEXT=262144`, `PARALLEL=8`, `KV_DTYPE=fp8`, `DRAFTS=1`, `VISION=1`,
@@ -378,7 +412,8 @@ How it works, the switches, all results and the caveats are in **[docs/patch-005
 start.sh      set up (first run) and start the server
 stop.sh       stop it
 scripts/      config.sh, prepare.sh, fetch.sh, banner.sh
-patches/      0001–0050 applied onto TensorFold at TF_REF
+windows/      native Windows on ARM: build.ps1, fetch.ps1, start.ps1, stop.ps1
+patches/      0001–0051 applied onto TensorFold at TF_REF
 tools/        verification scripts
 CREDITS.md    upstream credits
 NOTICE        third-party notices
