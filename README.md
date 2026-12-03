@@ -194,11 +194,11 @@ Prefill doesn't depend on the drafter.
 - Startup smoke test and the Derisked readiness check: **PASS**.
 
 **Additional GB10 checks on `0001`–`0064`** (native `sm_121` build):
-- With MiaAI's FP8 settings, DFlash2, four slots, and a 32,768-token window, the engine reported
+- With MiaAI's FP8 settings, DFlash2, four slots, a 32,768-token window and prompt caching off, the engine reported
   **27.7 s** with one loader thread before the comparison, **14.2 s** with default parallel loading,
   and **28.8 s** with one thread afterward. Both greedy prompts returned identical content,
   reasoning, finish reasons and logprob rows across those launches and the copy-extension launch.
-- With shared BF16 KV, DFlash2, eight slots, a 262,144-token window and a 16 GiB prompt cache,
+- With shared BF16 KV, DFlash2, copy extension enabled, eight slots, a 262,144-token window and a 16 GiB prompt cache,
   an auto-selected call streamed 33 argument fragments that assembled into valid JSON. The next-turn
   resume reused 870 cached prompt tokens and returned the expected answer.
 
