@@ -16,7 +16,7 @@
 Serve **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** on a single **NVIDIA DGX Spark** (GB10, `sm_121`, 128 GB
 unified memory) through an OpenAI-compatible API (plus a `/v1/messages` Messages-format endpoint). It runs [TensorFold](https://github.com/ashhart/TensorFold)'s Zig engine
 (`tensorfold-native`, Jürgen Schmied's Inkling 2 Mini CUDA engine at [PR #4441](https://github.com/ashhart/TensorFold/pull/4441), commit
-`dc2ca8a1`) plus `patches/0001`–`0050` (**v3.5**) and `0051`–`0060` in NVIDIA's PyTorch container. It has native CUDA vision (`inkling2_vision`: PNG, JPEG, WebP) and
+`dc2ca8a1`) plus `patches/0001`–`0050` (**v3.5**) and `0051`–`0064` in NVIDIA's PyTorch container. It has native CUDA vision (`inkling2_vision`: PNG, JPEG, WebP) and
 structured output and tool calling (`libtfgrammar.so`).
 
 > **New in v3.5:** patch `0050`, the stray-call rescue, by professorpalmer ([kintsugi-method](https://github.com/professorpalmer/kintsugi-method/)). When a request declares no tools and the model writes its code as a tool call anyway, you now get it back as code you can run. In long agent tests it went from 3 of 384 checkpoints passing to 130 of 384. Details and results: [docs/patch-0050-stray-call-rescue.md](docs/patch-0050-stray-call-rescue.md).
@@ -193,6 +193,15 @@ Prefill doesn't depend on the drafter.
 - **Vision** (live image, `VISION=1`): **PASS**. Three PNGs drafted equal `"draft": false`, and 4 requests at once equal serial ones.
 - Startup smoke test and the Derisked readiness check: **PASS**.
 
+**Additional GB10 checks on `0001`–`0064`** (native `sm_121` build):
+- With MiaAI's FP8 settings, DFlash2, four slots, and a 32,768-token window, the engine reported
+  **27.7 s** with one loader thread before the comparison, **14.2 s** with default parallel loading,
+  and **28.8 s** with one thread afterward. Both greedy prompts returned identical content,
+  reasoning, finish reasons and logprob rows across those launches and the copy-extension launch.
+- With shared BF16 KV, DFlash2, eight slots, a 262,144-token window and a 16 GiB prompt cache,
+  an auto-selected call streamed 33 argument fragments that assembled into valid JSON. The next-turn
+  resume reused 870 cached prompt tokens and returned the expected answer.
+
 **Patches `0001`–`0060`** (the image `scripts/prepare.sh` built from them), exact settings (`KV_DTYPE=bf16`,
 `TF_INKLING2_ATTN_FP8=0`, `TF_INKLING2_PREFILL_TC=0`, `TF_INKLING2_ATTN_FP8_TC=0`), `PARALLEL=8`:
 
@@ -326,6 +335,8 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh). Override them fro
 | `MAX_TOKENS` | `32768` | reply budget when a request sets none |
 | `PORT` / `HOST` | `8888` / `0.0.0.0` | API listen address |
 | `TENSORFOLD_MEMORY_RESERVE_GIB` | `9` | memory kept free when sizing the KV and prompt-cache pool |
+| `TF_INKLING2_COPY_EXTEND` | `0` | `1` adds agreement-gated context copies to lone draft windows |
+| `TF_INKLING2_LOAD_THREADS` | `12` | Weight packing threads (1–64). Set `1` for serial packing and the mapped read path |
 | `TF_INKLING2_ATTN_FP8` | `1` | FP8 attention projections (`0` for exact bf16) |
 | `TF_INKLING2_PREFILL_TC` | `1` | Blackwell native FP4/MXFP8 prefill tensor cores (`0` for exact bf16 MMA) |
 | `TF_INKLING2_ATTN_FP8_TC` | `1` | FP8 tensor-core prompt attention projections (`0` for exact bf16 activations; decode stays bf16) |
@@ -347,7 +358,7 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh). Override them fro
 - **Exact serial reference:** `"draft": false` on any request turns drafting off. Drafted replies match `"draft": false` token for token.
 - **Admission:** when all `PARALLEL` slots are full, new requests are rejected rather than queued.
 
-## Patches (`patches/0001`–`0060`)
+## Patches (`patches/0001`–`0064`)
 
 Applied in order onto TensorFold `dc2ca8a1` (PR #4441) by `scripts/prepare.sh`:
 
@@ -379,8 +390,12 @@ Applied in order onto TensorFold `dc2ca8a1` (PR #4441) by `scripts/prepare.sh`:
 | `0058` | With shared KV, DSpark's global ring on leased pages too (`TF_INKLING2_DRAFT_PAGES=1`), mapped a lease quantum at a time; one drafter stash arena (`mini_stash.zig`) |
 | `0059` | DFlash2 keeps a released stream's ring: a prompt resumed from the prompt cache whose new rows do not fill the 2,048-row window attends its kept context instead of drafting cold (`TF_INKLING2_DRAFT_KEEP=0` for the old path) |
 | `0060` | Optional combined drafter (`DRAFTER=hybrid`, i.e. `TF_INKLING2_DSPARK_DIR` with a DFlash2 `--drafter`): DFlash2 for prompts below `TF_INKLING2_DFLASH2_MAX_PROMPT` (2,048) tokens, DSpark from there; a resumed prompt follows the drafter that holds its context; DFlash2's chances (with `0031`'s lone hold rule) apply only to a step whose one stream drafts with DFlash2 (lanes `Facts.chances_lone`); DFlash2's sampled windows take `0033`'s block verification; no prompt trim (`0020`), as DSpark reads every prompt row |
+| `0061` | Stream Inkling tool-call arguments incrementally and preserve the v3.5 stray-call recovery |
+| `0062` | Flat suffix lookup index and opt-in agreement-gated copy extension (`TF_INKLING2_COPY_EXTEND=1`) |
+| `0063` | Prefer the returning slot and preserve its reusable tail page when resuming with shared BF16 KV |
+| `0064` | Parallel weight packing, pinned upload staging, and direct-I/O read-ahead |
 
-Any one of `0051`–`0057` and `0059`–`0060` can be left out and the rest still apply, except that `0058` needs `0056` and `0057`, and `0060` needs `0052` and `0056`–`0059`.
+For patches through `0060`, `0058` needs `0056` and `0057`, and `0060` needs `0052` and `0056`–`0059`. Apply `0061`–`0064` on top of that stack in order.
 
 
 ### v3.5 (`0050`): stray-call rescue
@@ -411,7 +426,7 @@ How it works, the switches, all results and the caveats are in **[docs/patch-005
 start.sh      set up (first run) and start the server
 stop.sh       stop it
 scripts/      config.sh, prepare.sh, fetch.sh, banner.sh
-patches/      0001–0060 applied onto TensorFold at TF_REF
+patches/      0001–0064 applied onto TensorFold at TF_REF
 tools/        verification scripts
 CREDITS.md    upstream credits
 NOTICE        third-party notices

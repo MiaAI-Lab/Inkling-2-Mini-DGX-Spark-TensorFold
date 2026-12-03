@@ -1,0 +1,250 @@
+diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
+index 12d9f1554..6add6a504 100644
+--- a/zig/src/cuda/qmmf.zig
++++ b/zig/src/cuda/qmmf.zig
+@@ -411,9 +411,14 @@ pub const Lane = struct {
+ 
+ /// bf16 [n, k] in the BF16 mode's order [npad/64][k/64][8][4][32][4]: n8 tile, k16 step, lane, b0 then b1 halves.
+ pub fn packBf16(out: []u16, w: []const u16, n: usize, k: usize) void {
++    packBf16Part(out, w, n, k, 0, out.len);
++}
++
++/// packBf16's values [lo, hi) of `out` (splits work across threads; every index is computed independently).
++pub fn packBf16Part(out: []u16, w: []const u16, n: usize, k: usize, lo: usize, hi: usize) void {
+     const npad = (n + 127) / 128 * 128;
+-    std.debug.assert(out.len == npad * k and w.len == n * k and k % group == 0);
+-    for (out, 0..) |*o, i| {
++    std.debug.assert(out.len == npad * k and w.len == n * k and k % group == 0 and lo <= hi and hi <= out.len);
++    for (out[lo..hi], lo..) |*o, i| {
+         const e = i % 4;
+         const lane = (i / 4) % 32;
+         const kt = (i / 128) % 4;
+diff --git a/zig/src/families/inkling2/mini_dflash.zig b/zig/src/families/inkling2/mini_dflash.zig
+index 806f11fc5..01c97e488 100644
+--- a/zig/src/families/inkling2/mini_dflash.zig
++++ b/zig/src/families/inkling2/mini_dflash.zig
+@@ -413,7 +413,7 @@ pub const Drafter = struct {
+         const out = try x.gpa.alloc(u16, cuda.modelopt.padded(n) * k);
+         defer x.gpa.free(out);
+         @memset(out, 0);
+-        cuda.qmmf.packBf16(out, src, n, k);
++        wts.packBf16(out, src, n, k);
+         return cuda.modelopt.bf16Weight(try x.upload(std.mem.sliceAsBytes(out)), n, k);
+     }
+ 
+@@ -629,7 +629,7 @@ pub const Drafter = struct {
+         const out = try x.gpa.alloc(u16, cuda.modelopt.padded(sel.len) * k);
+         defer x.gpa.free(out);
+         @memset(out, 0);
+-        cuda.qmmf.packBf16(out, src, sel.len, k);
++        wts.packBf16(out, src, sel.len, k);
+         return DeviceBuffer.fromHost(x.d, std.mem.sliceAsBytes(out));
+     }
+ 
+diff --git a/zig/src/families/inkling2/mini_weights.zig b/zig/src/families/inkling2/mini_weights.zig
+index 90bfeaf72..dec72f294 100644
+--- a/zig/src/families/inkling2/mini_weights.zig
++++ b/zig/src/families/inkling2/mini_weights.zig
+@@ -14,6 +14,42 @@ const ex = cuda.experts;
+ const mx = cuda.experts_mx;
+ const Tensor = core.checkpoint.Tensor;
+ 
++/// TF_INKLING2_LOAD_THREADS (default 12, 1 to 64): host threads that pack weights at load; 1 restores serial load.
++fn loadThreads() usize {
++    const S = struct {
++        var v: usize = 0;
++    };
++    if (S.v == 0) {
++        const parsed: usize = if (std.c.getenv("TF_INKLING2_LOAD_THREADS")) |e| (std.fmt.parseInt(usize, std.mem.span(e), 10) catch 12) else 12;
++        S.v = @max(1, @min(parsed, 64));
++    }
++    return S.v;
++}
++
++/// Run f(ctx, lo, hi) over [0, n) across up to loadThreads() contiguous ranges.
++pub fn parallel(n: usize, ctx: anytype, comptime f: fn (@TypeOf(ctx), usize, usize) void) void {
++    const t = @min(loadThreads(), n, 64);
++    if (t <= 1) return f(ctx, 0, n);
++    var threads: [64]?std.Thread = @splat(null);
++    for (1..t) |k| threads[k] = std.Thread.spawn(.{}, f, .{ ctx, n * k / t, n * (k + 1) / t }) catch null;
++    f(ctx, 0, n / t);
++    for (1..t) |k| if (threads[k]) |th| th.join() else f(ctx, n * k / t, n * (k + 1) / t);
++}
++
++/// qmmf.packBf16 split over 4,096-value tile ranges (identical packed bytes).
++pub fn packBf16(out: []u16, w: []const u16, n: usize, k: usize) void {
++    const Ctx = struct {
++        out: []u16,
++        w: []const u16,
++        n: usize,
++        k: usize,
++        fn run(c: *const @This(), lo: usize, hi: usize) void {
++            cuda.qmmf.packBf16Part(c.out, c.w, c.n, c.k, lo * 4096, hi * 4096);
++        }
++    };
++    parallel(out.len / 4096, &Ctx{ .out = out, .w = w, .n = n, .k = k }, Ctx.run);
++}
++
+ /// NVFP4's outer scale denominator as Mini ships it (scales/RESULTS.md); another value is refused.
+ pub const nvfp4_denominator = 2688;
+ 
+@@ -98,13 +134,37 @@ pub const Weights = struct {
+     buffers: std.ArrayList(DeviceBuffer) = .empty,
+     bytes: usize = 0,
+ 
++    stage: ?cuda.HostBuffer = null,
++
+     pub fn deinit(w: *Weights) void {
++        w.dropStage();
+         for (w.buffers.items) |*b| b.free();
+         w.buffers.deinit(w.gpa);
+         w.gpa.free(w.layers);
+         w.* = undefined;
+     }
+ 
++    fn staged(w: *Weights, d: *const cuda.Driver, len: usize) ![]align(16) u8 {
++        if (w.stage) |st| if (st.bytes.len >= len) return st.bytes[0..len];
++        w.dropStage();
++        w.stage = try cuda.HostBuffer.alloc(d, len);
++        return w.stage.?.bytes[0..len];
++    }
++
++    fn dropStage(w: *Weights) void {
++        if (w.stage) |*st| st.free();
++        w.stage = null;
++    }
++
++    fn uploadPinned(w: *Weights, d: *const cuda.Driver, bytes: []const u8) !u64 {
++        var b = try DeviceBuffer.alloc(d, bytes.len);
++        errdefer b.free();
++        try d.check(d.api.cuMemcpyHtoD_v2(b.ptr, bytes.ptr, bytes.len), "cuMemcpyHtoD pinned Inkling 2 Mini experts");
++        try w.buffers.append(w.gpa, b);
++        w.bytes += bytes.len;
++        return b.ptr;
++    }
++
+     fn upload(w: *Weights, d: *const cuda.Driver, bytes: []const u8) !u64 {
+         var b = try DeviceBuffer.fromHost(d, bytes);
+         errdefer b.free();
+@@ -129,7 +189,7 @@ pub const Weights = struct {
+         }
+         const out = try w.gpa.alloc(u16, npad * k);
+         defer w.gpa.free(out);
+-        cuda.qmmf.packBf16(out, src, f.all, k);
++        packBf16(out, src, f.all, k);
+         const base = try w.upload(d, std.mem.sliceAsBytes(out));
+         const sk = cuda.qmmf.splitK(parts[0].dim(0), k);
+         for (parts) |t| if (cuda.qmmf.splitK(t.dim(0), k) != sk) return error.Inkling2FusedSlices;
+@@ -181,7 +241,7 @@ pub const Weights = struct {
+         const src = try w.gpa.alloc(u16, n * k);
+         defer w.gpa.free(src);
+         @memcpy(std.mem.sliceAsBytes(src), t.bytes[0 .. n * k * 2]);
+-        cuda.qmmf.packBf16(out, src, n, k);
++        packBf16(out, src, n, k);
+         return cuda.modelopt.bf16Weight(try w.upload(d, std.mem.sliceAsBytes(out)), n, k);
+     }
+ };
+@@ -269,10 +329,21 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []co
+         w.unembed = if (checkX()) try w.lane(d, ue, t.unpadded_vocab) else cuda.modelopt.bf16Weight(0, t.unpadded_vocab, ue.dim(1));
+     } else w.unembed = try w.lane(d, ue, t.unpadded_vocab);
+     w.ones = try w.upload(d, std.mem.sliceAsBytes(&@as([64]f32, @splat(1.0))));
++    ck.release();
++    const readers = if (loadThreads() > 1) try core.checkpoint.loadReaders() else 0;
++    var direct = core.checkpoint.direct.Layers.init(gpa, &ck, readers);
++    defer direct.deinit();
+     for (w.layers, 0..) |*l, i| {
++        var pbuf: [2][48]u8 = undefined;
++        const p = try std.fmt.bufPrint(&pbuf[0], "model.llm.layers.{d}.", .{i});
++        const next = if (i + 1 < w.layers.len) try std.fmt.bufPrint(&pbuf[1], "model.llm.layers.{d}.", .{i + 1}) else null;
++        try direct.enter(p, next);
+         l.* = try layer(&w, d, &ck, @intCast(i), prec[i]);
+-        ck.release(); // the mapped pages already copied: drop them from the page cache's working set
++        if (!direct.on()) ck.release();
+     }
++    direct.mapped();
++    w.dropStage();
++    ck.release();
+     return w;
+ }
+ 
+@@ -358,32 +429,55 @@ fn experts(w: *Weights, d: *const cuda.Driver, ck: *core.checkpoint.Checkpoint,
+     const s2 = try get(ck, pre ++ "w2_weight_scale", L);
+     const up_words = (if (nv) ex.Nvfp4Experts.bytes(1, m, h, 2) else mx.Mxfp8Experts.bytes(1, m, h, 2)) / 4;
+     const down_words = (if (nv) ex.Nvfp4Experts.bytes(1, h, m, 1) else mx.Mxfp8Experts.bytes(1, h, m, 1)) / 4;
+-    const up = try w.gpa.alloc(u32, e * up_words);
+-    defer w.gpa.free(up);
+-    const down = try w.gpa.alloc(u32, e * down_words);
+-    defer w.gpa.free(down);
+-    const cb = w13.bytes.len / e;
+-    const sb = s13.bytes.len / e;
+-    const split = try w.gpa.alloc(u8, cb + sb);
+-    defer w.gpa.free(split);
+-    const c2 = w2.bytes.len / e;
+-    const sc2 = s2.bytes.len / e;
+-    for (0..e) |x| {
+-        mx.splitGateUp(w13.bytes[x * cb ..][0..cb], cb / (2 * m), split[0 .. cb / 2], split[cb / 2 .. cb]);
+-        mx.splitGateUp(s13.bytes[x * sb ..][0..sb], sb / (2 * m), split[cb..][0 .. sb / 2], split[cb + sb / 2 ..][0 .. sb / 2]);
+-        const gate = [2][]const u8{ split[0 .. cb / 2], split[cb..][0 .. sb / 2] };
+-        const upm = [2][]const u8{ split[cb / 2 .. cb], split[cb + sb / 2 ..][0 .. sb / 2] };
+-        const o = up[x * up_words ..][0..up_words];
+-        const dn = down[x * down_words ..][0..down_words];
+-        if (nv) {
+-            ex.Nvfp4Experts.packGateUp(o, gate, upm, m, h);
+-            ex.Nvfp4Experts.packOne(dn, w2.bytes[x * c2 ..][0..c2], s2.bytes[x * sc2 ..][0..sc2], h, m);
+-        } else {
+-            mx.Mxfp8Experts.packGateUp(o, gate, upm, m, h);
+-            mx.Mxfp8Experts.packOne(dn, w2.bytes[x * c2 ..][0..c2], s2.bytes[x * sc2 ..][0..sc2], h, m);
++    const stage = try w.staged(d, 4 * e * (up_words + down_words));
++    const up: []u32 = @alignCast(std.mem.bytesAsSlice(u32, stage[0 .. 4 * e * up_words]));
++    const down: []u32 = @alignCast(std.mem.bytesAsSlice(u32, stage[4 * e * up_words ..]));
++    const Pack = struct {
++        nv: bool,
++        m: usize,
++        h: usize,
++        w13: []const u8,
++        s13: []const u8,
++        w2: []const u8,
++        s2: []const u8,
++        cb: usize,
++        sb: usize,
++        c2: usize,
++        sc2: usize,
++        up: []u32,
++        down: []u32,
++        up_words: usize,
++        down_words: usize,
++        failed: std.atomic.Value(bool) = .init(false),
++        fn run(p: *@This(), lo: usize, hi: usize) void {
++            const split = std.heap.page_allocator.alloc(u8, p.cb + p.sb) catch {
++                p.failed.store(true, .monotonic);
++                return;
++            };
++            defer std.heap.page_allocator.free(split);
++            for (lo..hi) |x| {
++                mx.splitGateUp(p.w13[x * p.cb ..][0..p.cb], p.cb / (2 * p.m), split[0 .. p.cb / 2], split[p.cb / 2 .. p.cb]);
++                mx.splitGateUp(p.s13[x * p.sb ..][0..p.sb], p.sb / (2 * p.m), split[p.cb..][0 .. p.sb / 2], split[p.cb + p.sb / 2 ..][0 .. p.sb / 2]);
++                const gate = [2][]const u8{ split[0 .. p.cb / 2], split[p.cb..][0 .. p.sb / 2] };
++                const upm = [2][]const u8{ split[p.cb / 2 .. p.cb], split[p.cb + p.sb / 2 ..][0 .. p.sb / 2] };
++                const o = p.up[x * p.up_words ..][0..p.up_words];
++                const dn = p.down[x * p.down_words ..][0..p.down_words];
++                @memset(o, 0);
++                @memset(dn, 0);
++                if (p.nv) {
++                    ex.Nvfp4Experts.packGateUp(o, gate, upm, p.m, p.h);
++                    ex.Nvfp4Experts.packOne(dn, p.w2[x * p.c2 ..][0..p.c2], p.s2[x * p.sc2 ..][0..p.sc2], p.h, p.m);
++                } else {
++                    mx.Mxfp8Experts.packGateUp(o, gate, upm, p.m, p.h);
++                    mx.Mxfp8Experts.packOne(dn, p.w2[x * p.c2 ..][0..p.c2], p.s2[x * p.sc2 ..][0..p.sc2], p.h, p.m);
++                }
++            }
+         }
+-    }
+-    var l: ex.Layer = .{ .format = if (nv) .nvfp4 else .mxfp8, .up = try w.upload(d, std.mem.sliceAsBytes(up)), .down = try w.upload(d, std.mem.sliceAsBytes(down)), .width = m, .dims = h, .experts = e, .caps = .{ c.gate_cap, c.up_cap } };
++    };
++    var pack: Pack = .{ .nv = nv, .m = m, .h = h, .w13 = w13.bytes, .s13 = s13.bytes, .w2 = w2.bytes, .s2 = s2.bytes, .cb = w13.bytes.len / e, .sb = s13.bytes.len / e, .c2 = w2.bytes.len / e, .sc2 = s2.bytes.len / e, .up = up, .down = down, .up_words = up_words, .down_words = down_words };
++    parallel(e, &pack, Pack.run);
++    if (pack.failed.load(.monotonic)) return error.OutOfMemory;
++    var l: ex.Layer = .{ .format = if (nv) .nvfp4 else .mxfp8, .up = try w.uploadPinned(d, std.mem.sliceAsBytes(up)), .down = try w.uploadPinned(d, std.mem.sliceAsBytes(down)), .width = m, .dims = h, .experts = e, .caps = .{ c.gate_cap, c.up_cap } };
+     if (nv) {
+         var f13 = try w.gpa.alloc(f32, 2 * e);
+         defer w.gpa.free(f13);
