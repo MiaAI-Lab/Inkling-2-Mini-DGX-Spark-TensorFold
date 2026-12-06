@@ -1,0 +1,3 @@
+# The patches must keep LF line endings on every checkout (git apply refuses CRLF copies), and so must the scripts.
+*.patch -text
+*.sh text eol=lf
