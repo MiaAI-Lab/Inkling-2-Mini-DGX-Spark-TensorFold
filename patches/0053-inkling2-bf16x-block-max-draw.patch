@@ -9,10 +9,10 @@ Subject: [PATCH] inkling2: draw greedy and small top-k rows from bf16x block
  zig/kernels/cuda/inkling2/block_max.cuh    | 400 +++++++++++++++++++++
  zig/kernels/cuda/inkling2/ops.cu           |   2 +
  zig/src/families/inkling2/mini_backend.zig |  87 ++++-
- zig/src/families/inkling2/mini_model.zig   |  55 ++-
+ zig/src/families/inkling2/mini_model.zig   |  57 ++-
  zig/src/families/inkling2/mini_visit.zig   |   1 +
  zig/src/families/inkling2/ops.zig          |  71 ++++
- 7 files changed, 595 insertions(+), 37 deletions(-)
+ 7 files changed, 596 insertions(+), 38 deletions(-)
  create mode 100644 zig/kernels/cuda/inkling2/block_max.cuh
 
 diff --git a/zig/kernels/cuda/inkling2/bf16x.cuh b/zig/kernels/cuda/inkling2/bf16x.cuh
@@ -623,7 +623,7 @@ index 868b148..8293ad4 100644
              @memcpy(o.drafts[0 .. n - 1], l.rows.items[1..]);
              l.len = l.base + n;
 diff --git a/zig/src/families/inkling2/mini_model.zig b/zig/src/families/inkling2/mini_model.zig
-index 5e00bdc..b005102 100644
+index 5e00bdc..4ac2d80 100644
 --- a/zig/src/families/inkling2/mini_model.zig
 +++ b/zig/src/families/inkling2/mini_model.zig
 @@ -22,9 +22,11 @@ const WideGraphKey = struct {
@@ -678,16 +678,18 @@ index 5e00bdc..b005102 100644
          for (m.buffers.items) |*b| b.free();
          m.buffers.deinit(m.gpa);
      }
-@@ -362,6 +363,9 @@ pub const Model = struct {
+@@ -362,7 +363,10 @@ pub const Model = struct {
          };
          if (m.planned == null) try m.upload(s, m.sites, std.mem.sliceAsBytes(table[0..m.n_sites]));
          try m.scratch(k);
+-        if (lazyOn()) try m.buildLazy(s, k);
 +        if (std.c.getenv("TF_INKLING2_CERT_HEAD")) |mode| {
 +            if (std.mem.eql(u8, std.mem.span(mode), "fuse") and m.w.unembed_x != null) try m.buildBlockMax();
 +        }
-         if (lazyOn()) try m.buildLazy(s, k);
++        if (m.block_max == null and lazyOn()) try m.buildLazy(s, k);
          if (attnFp8On()) try m.buildAttn8(s, k);
          if (wts.checkX() and m.planned == null and m.w.unembed_x != null and m.w.unembed.codes != 0) try m.checkHeadX(s, k);
+     }
 @@ -533,6 +537,18 @@ pub const Model = struct {
          return v[0] != '0';
      }
