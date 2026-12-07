@@ -1,0 +1,637 @@
+diff --git a/zig/src/core/lanes/config.zig b/zig/src/core/lanes/config.zig
+index 5f4f9b943..e97e37cf1 100644
+--- a/zig/src/core/lanes/config.zig
++++ b/zig/src/core/lanes/config.zig
+@@ -64,6 +64,7 @@ pub const Model = struct {
+     lane_costs: []const Cost = &.{}, // a lone stream's window ms by rows, up to its widest tree (timed at load)
+     lone_cost_tile: u32 = 0, // live lone-window pricing probes at these target row boundaries (0: off)
+     context_copies: bool = false, // a lone head window shares its agreeing copy path and appends the rest
++    copy_extend: bool = false, // a lone stream's whole head block that equals its context copy is extended by the copy's continuation (no copy rounds)
+     copy_match: i64 = 8, // matching history tokens a copy needs
+     lone_copies: bool = true, // a lone stream proposes copies (false: only streams in shared rounds do)
+ };
+@@ -123,6 +124,7 @@ pub const Config = struct {
+     shared_mtp_cap: u32 = 0, // Model.shared_mtp_cap
+     lone_cost_tile: u32 = 0, // Model.lone_cost_tile
+     context_copies: bool = false, // Model.context_copies, within the existing verification width
++    copy_extend: bool = false, // Model.copy_extend (with copy_drafts): windows.copyExtend; every other copy path is off
+     enter_match: i64 = 8, // matching tokens a copy needs (rejects coincidental indentation)
+     copy_rate: f64 = 0.94, // a copied token's chance of landing in allocation
+     lone_copies: bool = true, // Model.lone_copies
+@@ -167,6 +169,7 @@ pub const Config = struct {
+             .limit_shared_drafts = m.limit_shared_drafts,
+             .root_copies = m.root_copies and m.copy_drafts,
+             .context_copies = m.context_copies and m.copy_drafts,
++            .copy_extend = m.copy_extend and m.copy_drafts and !m.context_copies and !m.root_copies,
+             .enter_match = @max(1, m.copy_match),
+             .lone_copies = m.lone_copies,
+             .lone_cost_tile = m.lone_cost_tile,
+diff --git a/zig/src/core/lanes/copy_extend_test.zig b/zig/src/core/lanes/copy_extend_test.zig
+new file mode 100644
+index 000000000..c62bb870f
+--- /dev/null
++++ b/zig/src/core/lanes/copy_extend_test.zig
+@@ -0,0 +1,153 @@
++//! Model.copy_extend: a lone stream's whole head block that equals its context copy runs wider, with the
++//! copy's continuation past the block; a copy never takes a round, and replies equal one-token decode.
++const std = @import("std");
++const Config = @import("config.zig").Config;
++const Engine = @import("engine.zig").Engine;
++const be = @import("backend.zig");
++const sm = @import("stream.zig");
++const fake = @import("fake.zig");
++const Proposer = @import("proposer.zig").Proposer;
++const Drafted = @import("drafted.zig").Drafted;
++const dt = @import("drafted_test.zig");
++
++const gpa = std.testing.allocator;
++
++/// Proposes what dt.FakeDrafter drafts from the same context (so a whole block agrees), or a wrong first token.
++const Copier = struct {
++    out: [15]u32 = undefined,
++    match: i64 = 0,
++    wrong: bool = false,
++    var calls: u32 = 0; // lookups asked (every Copier)
++    var never: bool = false; // no copy in the context: every lookup misses
++
++    fn propose(ptr: *anyopaque, context: []const u32, most: i64) anyerror![]const u32 {
++        const c: *Copier = @ptrCast(@alignCast(ptr));
++        c.match = 0;
++        calls += 1;
++        if (never) return &.{};
++        if (most < 2) return &.{};
++        var history: [512]u32 = undefined;
++        @memcpy(history[0..context.len], context);
++        const n: usize = @intCast(@min(15, most));
++        // dt.FakeDrafter's own guess for the same rows (its planted misses included): its held block, continued
++        for (c.out[0..n], 0..) |*t, k| {
++            const at = context.len + k;
++            t.* = fake.next(history[0 .. context.len + k], null, at);
++            if ((at *% 2654435761 + k) % 5 == 0) t.* = (t.* + 1) % fake.vocab;
++            history[context.len + k] = t.*;
++        }
++        if (c.wrong) c.out[0] = (c.out[0] + 2) % fake.vocab;
++        c.match = 100;
++        return c.out[0..n];
++    }
++
++    fn lastMatch(ptr: *anyopaque) i64 {
++        return @as(*Copier, @ptrCast(@alignCast(ptr))).match;
++    }
++
++    const vtable: Proposer.VTable = .{ .propose = propose, .last_match = lastMatch };
++};
++
++/// The round loop's windows before the wrapper turns held drafts into host tokens: the widest, and pure copies.
++const Watch = struct {
++    var inner_verify: *const fn (*anyopaque, []const be.Window, []be.Verified) anyerror!void = undefined;
++    var widest: usize = 0;
++    var extended: u32 = 0;
++    var copy_rounds: u32 = 0;
++
++    fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
++        for (windows) |w| {
++            widest = @max(widest, w.rows());
++            if (w.rows() > 8) extended += 1;
++            if (w.held == 0 and w.tokens.len > 0 and w.rows() <= 8) copy_rounds += 1;
++        }
++        return inner_verify(ptr, windows, out);
++    }
++};
++
++const flat = [_]@import("config.zig").Cost{
++    .{ .width = 1, .ms = 30 }, .{ .width = 2, .ms = 30 }, .{ .width = 3, .ms = 30 }, .{ .width = 4, .ms = 30 },
++    .{ .width = 5, .ms = 30 }, .{ .width = 6, .ms = 30 }, .{ .width = 7, .ms = 30 }, .{ .width = 8, .ms = 30 },
++};
++
++const Run = struct { tokens: [256]u32 = undefined, len: usize = 0, widest: usize = 0, extended: u32 = 0, copy_rounds: u32 = 0 };
++
++fn run(drafts: bool, extend: bool, wrong: bool) !Run {
++    Watch.widest = 0;
++    Watch.extended = 0;
++    Watch.copy_rounds = 0;
++    var target: fake.Fake = .{ .gpa = gpa };
++    defer target.deinit();
++    // a free, confident block: the depth rule holds all seven drafts (as the lone allocator grants a whole block)
++    var head: dt.FakeDrafter = .{ .facts_ = .{ .depth = 7, .step_ms = 0.0, .batched = true, .fixed_block = true, .plain_guard = false, .prior = &.{ 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99 } } };
++    defer head.deinit();
++    var wrapped = try Drafted.init(gpa, target.backend(), head.drafter());
++    defer wrapped.deinit();
++    var seen = if (drafts) wrapped.backend() else target.backend();
++    var verified = seen.vtable.*;
++    Watch.inner_verify = verified.verify;
++    verified.verify = Watch.verify;
++    seen.vtable = &verified;
++    const m: @import("config.zig").Model = .{ .exact_width = 16, .hidden_rows = true, .batch_rows = 32, .max_streams = 4, .copy_extend = extend, .copy_match = 12, .window_costs = &flat }; // every width priced alike: the depth rule holds the whole block
++    var cfg = try Config.init(gpa, if (drafts) wrapped.facts(m) else m, 16, 15);
++    defer cfg.deinit(gpa);
++    var clock: fake.FixedClock = .{};
++    var engine = Engine.init(gpa, &cfg, seen, clock.clock());
++    defer engine.deinit();
++    var copier: Copier = .{ .wrong = wrong };
++    var s = try sm.Stream.init(gpa, .{ .id = "s", .prompt = dt.long[0..12], .max_new = 240, .eos = &.{96}, .drafts = drafts, .proposer = .{ .ptr = &copier, .vtable = &Copier.vtable } });
++    defer s.deinit(gpa);
++    try engine.addStream(&s);
++    while (engine.activeCount() > 0) try engine.step();
++    var out: Run = .{ .len = s.emitted().len, .widest = Watch.widest, .extended = Watch.extended, .copy_rounds = Watch.copy_rounds };
++    @memcpy(out.tokens[0..out.len], s.emitted());
++    return out;
++}
++
++test "copy_extend: an agreeing whole block runs up to 16 rows, a disagreeing one stays 8, no copy round; replies equal one-token decode" {
++    const plain = try run(false, false, false);
++    const agree = try run(true, true, false);
++    const differ = try run(true, true, true);
++    const off = try run(true, false, false); // plain copy drafts (copy rounds allowed), for the replies only
++    for ([_]Run{ agree, differ, off }) |r| try std.testing.expectEqualSlices(u32, plain.tokens[0..plain.len], r.tokens[0..r.len]);
++    try std.testing.expect(agree.extended > 0);
++    try std.testing.expectEqual(@as(usize, 16), agree.widest);
++    try std.testing.expectEqual(@as(u32, 0), differ.extended);
++    try std.testing.expect(differ.widest <= 8);
++    try std.testing.expectEqual(@as(u32, 0), agree.copy_rounds + differ.copy_rounds); // copies never take a round
++}
++
++test "copy_extend needs copy drafts and excludes context copies and root copies" {
++    const base: @import("config.zig").Model = .{ .exact_width = 16, .copy_extend = true };
++    var on = try Config.init(gpa, base, 16, 15);
++    defer on.deinit(gpa);
++    try std.testing.expect(on.copy_extend);
++    var no_copies = base;
++    no_copies.copy_drafts = false;
++    var c1 = try Config.init(gpa, no_copies, 16, 15);
++    defer c1.deinit(gpa);
++    try std.testing.expect(!c1.copy_extend);
++    var ctx = base;
++    ctx.context_copies = true;
++    var c2 = try Config.init(gpa, ctx, 16, 15);
++    defer c2.deinit(gpa);
++    try std.testing.expect(!c2.copy_extend);
++}
++
++test "copy_extend backs off a stream whose lookups find no copy (1, 2, 4, 8, 16 skipped); replies unchanged" {
++    const plain = try run(false, false, false);
++    Copier.calls = 0;
++    const agree = try run(true, true, false);
++    const agreeing_calls = Copier.calls;
++    Copier.never = true;
++    defer Copier.never = false;
++    Copier.calls = 0;
++    const missing = try run(true, true, false);
++    const missing_calls = Copier.calls;
++    for ([_]Run{ agree, missing }) |r| try std.testing.expectEqualSlices(u32, plain.tokens[0..plain.len], r.tokens[0..r.len]);
++    try std.testing.expectEqual(@as(u32, 0), missing.extended);
++    // an agreeing copy keeps being asked every whole block; a missing one only after 1, 2, 4, 8, 16 skipped asks
++    try std.testing.expect(agree.extended > 0);
++    try std.testing.expect(agreeing_calls >= agree.extended);
++    try std.testing.expect(missing_calls >= 5 and missing_calls * 3 < agreeing_calls);
++}
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index 6ecfff417..b5bae1f8a 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -262,6 +262,7 @@ pub const Engine = struct {
+         const a = e.arena.allocator();
+         var plans = [_]Plan{try win.plan(e, s, copied)};
+         if (plans[0].kind == .head and (e.cfg.node_probabilities or e.trim != null or lone_costs.enabled(e, plans[0]))) try win.allocate(e, &plans);
++        try win.copyExtend(e, &plans[0]);
+         try win.constrain(e, &plans[0]);
+         const plan = plans[0];
+         const early = e.cfg.family_mtp and s.drafts and plan.kind != .forced and e.cfg.speculate_early and plan.parents == null and s.grammar == null;
+@@ -285,7 +286,7 @@ pub const Engine = struct {
+                 if (early) if (e.backend.vtable.unspeculate) |undo| try undo(e.backend.ptr, s);
+                 try e.draftLate(s, plan.position, o.follow, o.path, null);
+             }
+-            if (e.cfg.timed and (plan.kind == .head or (plan.kind == .none and e.cfg.plain_guard))) {
++            if (e.cfg.timed and !plan.copy_ext and (plan.kind == .head or (plan.kind == .none and e.cfg.plain_guard))) {
+                 const ms = e.clock.elapsedMs(.cost);
+                 const first = s.rounds == 1; // a stream's first round carries the prefill-to-decode switch
+                 try trail.event(e, &.{ f("ev", str("cost")), f("stream", str(s.id)), f("drafts", int(rows - 1)), f("init", .{ .bool = first }), f("ms", ev.bits(ms)) });
+@@ -304,7 +305,7 @@ pub const Engine = struct {
+             // the pick that shaped this round, priced from its own measured rounds next time
+             if (priced) |p| s.measured[p.choice].add(e.clock.elapsedMs(.cost) - p.ms);
+         }
+-        if (e.cfg.timed and plan.kind == .head) {
++        if (e.cfg.timed and plan.kind == .head and !plan.copy_ext) {
+             const ms = e.clock.elapsedMs(.overhead);
+             try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(1)), f("rows", int(rows)), f("ms", ev.bits(ms)) });
+             try e.rule.observeOverhead(1, rows, ms, s.sampling != null, 0.0);
+diff --git a/zig/src/core/lanes/lanes.zig b/zig/src/core/lanes/lanes.zig
+index 014b00d71..ab6008c8f 100644
+--- a/zig/src/core/lanes/lanes.zig
++++ b/zig/src/core/lanes/lanes.zig
+@@ -78,6 +78,7 @@ test {
+     _ = @import("drafter_depth_sweep_test.zig");
+     _ = @import("drafted_chances_test.zig");
+     _ = @import("drafted_copy_test.zig");
++    _ = @import("copy_extend_test.zig");
+     _ = @import("root_copy_test.zig");
+     _ = @import("drafted_grammar_test.zig");
+     _ = @import("windows_grammar_test.zig");
+diff --git a/zig/src/core/lanes/proposer.zig b/zig/src/core/lanes/proposer.zig
+index 127dbe450..5f01c98b7 100644
+--- a/zig/src/core/lanes/proposer.zig
++++ b/zig/src/core/lanes/proposer.zig
+@@ -59,6 +59,11 @@ pub const Params = struct {
+     silence_rounds: i64 = 16,
+     window: usize = 4,
+     confident_match: i64 = 24,
++    /// Earlier positions of the query n-gram a lookup compares, newest first (0: all of them).
++    max_scan: usize = 0,
++    /// The index: true, the newest position of each n-gram and a link from every position to the n-gram's previous one
++    /// (one hash put a position); false, a list of positions an n-gram. Both give the same proposals.
++    chain: bool = true,
+ };
+ 
+ /// Continuations backed by enough matching context; silent for `silence_rounds` asks (not rounds) after rejections.
+@@ -66,6 +71,8 @@ pub const SuffixLookup = struct {
+     gpa: Allocator,
+     params: Params,
+     index: std.AutoHashMapUnmanaged(Key, std.ArrayList(u32)) = .empty,
++    head: std.AutoHashMapUnmanaged(Key, u32) = .empty, // chain: each n-gram's newest position
++    prev: std.ArrayList(u32) = .empty, // chain: a position's previous position of the same n-gram (none: maxInt)
+     indexed: usize = 0,
+     last_key: Key = undefined,
+     recent: std.ArrayList(i64) = .empty,
+@@ -91,6 +98,8 @@ pub const SuffixLookup = struct {
+     pub fn deinit(s: *SuffixLookup) void {
+         s.clearIndex();
+         s.index.deinit(s.gpa);
++        s.head.deinit(s.gpa);
++        s.prev.deinit(s.gpa);
+         s.recent.deinit(s.gpa);
+         s.out.deinit(s.gpa);
+     }
+@@ -130,6 +139,8 @@ pub const SuffixLookup = struct {
+         var it = s.index.valueIterator();
+         while (it.next()) |list| list.deinit(s.gpa);
+         s.index.clearRetainingCapacity();
++        s.head.clearRetainingCapacity();
++        s.prev.clearRetainingCapacity();
+     }
+ 
+     fn keyAt(s: *const SuffixLookup, context: []const u32, end: usize) Key {
+@@ -142,6 +153,18 @@ pub const SuffixLookup = struct {
+     fn extend(s: *SuffixLookup, context: []const u32) !void {
+         const n = s.params.ngram;
+         var position = @max(s.indexed, n - 1);
++        if (s.params.chain) {
++            if (s.prev.items.len < position) try s.prev.appendNTimes(s.gpa, none, position - s.prev.items.len);
++            try s.head.ensureUnusedCapacity(s.gpa, @intCast(context.len - @min(context.len, position)));
++            try s.prev.ensureTotalCapacity(s.gpa, context.len);
++            while (position < context.len) : (position += 1) {
++                const got = s.head.getOrPutAssumeCapacity(s.keyAt(context, position + 1));
++                s.prev.appendAssumeCapacity(if (got.found_existing) got.value_ptr.* else none);
++                got.value_ptr.* = @intCast(position);
++            }
++            s.indexed = context.len;
++            return;
++        }
+         while (position < context.len) : (position += 1) {
+             const got = try s.index.getOrPut(s.gpa, s.keyAt(context, position + 1));
+             if (!got.found_existing) got.value_ptr.* = .empty;
+@@ -177,14 +200,18 @@ pub const SuffixLookup = struct {
+         const len = std.math.add(usize, history.len, tail.len) catch return error.ContextTooLong;
+         var key: Key = @splat(0xFFFF_FFFF);
+         for (key[0..n], len - n..) |*k, i| k.* = joined(history, tail, i);
+-        const positions = (s.index.get(key) orelse return s.out.items).items;
++        var cursor: Cursor = if (s.params.chain)
++            .{ .chain = .{ .at = s.head.get(key) orelse return s.out.items, .prev = s.prev.items } }
++        else
++            .{ .list = .{ .left = (s.index.get(key) orelse return s.out.items).items } };
+         var best_end: usize = 0;
+         var best_len: i64 = 0;
+-        var i = positions.len;
+-        while (i > 0) {
+-            i -= 1;
+-            const end: usize = positions[i] + 1;
++        var scanned: usize = 0;
++        while (cursor.next()) |at| {
++            const end: usize = at + 1;
+             if (end >= history.len) continue;
++            if (s.params.max_scan != 0 and scanned == s.params.max_scan) break; // positions compared, newest first
++            scanned += 1;
+             var length: i64 = 0;
+             while (length < s.params.max_extension and length < end and history[end - 1 - @as(usize, @intCast(length))] == joined(history, tail, len - 1 - @as(usize, @intCast(length)))) length += 1;
+             if (length > best_len) {
+@@ -206,6 +233,31 @@ pub const SuffixLookup = struct {
+         return s.out.items;
+     }
+ 
++    const none = std.math.maxInt(u32);
++
++    /// An n-gram's earlier positions, newest first: the chain's links, or the list read backwards.
++    const Cursor = union(enum) {
++        chain: struct { at: u32, prev: []const u32 },
++        list: struct { left: []const u32 },
++
++        fn next(c: *Cursor) ?u32 {
++            switch (c.*) {
++                .chain => |*x| {
++                    if (x.at == none) return null;
++                    const at = x.at;
++                    x.at = x.prev[at];
++                    return at;
++                },
++                .list => |*x| {
++                    if (x.left.len == 0) return null;
++                    const at = x.left[x.left.len - 1];
++                    x.left = x.left[0 .. x.left.len - 1];
++                    return at;
++                },
++            }
++        }
++    };
++
+     fn joined(history: []const u32, tail: []const u32, i: usize) u32 {
+         return if (i < history.len) history[i] else tail[i - history.len];
+     }
+@@ -227,6 +279,41 @@ pub const SuffixLookup = struct {
+     }
+ };
+ 
++test "suffix lookup: the chain index proposes what the list index does, ask by ask; max_scan stops the walk early" {
++    const gpa = std.testing.allocator;
++    var chain = try SuffixLookup.init(gpa, .{ .ngram = 3, .min_match = 4 });
++    defer chain.deinit();
++    var list = try SuffixLookup.init(gpa, .{ .ngram = 3, .min_match = 4, .chain = false });
++    defer list.deinit();
++    var history: [3000]u32 = undefined;
++    var x: u32 = 12345;
++    for (&history, 0..) |*t, i| {
++        x = x *% 1103515245 +% 12345;
++        // a small vocabulary with repeated passages: copies of every length
++        t.* = if (i > 600 and (x >> 20) % 3 == 0) history[i - 517] else (x >> 16) % 11;
++    }
++    var asks: usize = 0;
++    var end: usize = 8;
++    while (end <= history.len) : (end += 7) {
++        const a = try chain.propose(history[0..end], 12);
++        const b = try list.propose(history[0..end], 12);
++        try std.testing.expectEqualSlices(u32, b, a);
++        try std.testing.expectEqual(list.last_match, chain.last_match);
++        try std.testing.expectEqual(list.last_end, chain.last_end);
++        if (a.len > 0) asks += 1;
++    }
++    try std.testing.expect(asks > 50);
++    var capped = try SuffixLookup.init(gpa, .{ .ngram = 2, .min_match = 2, .max_scan = 1 });
++    defer capped.deinit();
++    // the newest earlier [1, 2] (ending at 6) matches 2 back; an older one (ending at 2) matches 3: the cap keeps the newest
++    const ctx2 = [_]u32{ 0, 1, 2, 3, 8, 1, 2, 4, 0, 1, 2 };
++    const got = try capped.propose(&ctx2, 1);
++    try std.testing.expectEqualSlices(u32, &.{4}, got);
++    var full = try SuffixLookup.init(gpa, .{ .ngram = 2, .min_match = 2 });
++    defer full.deinit();
++    try std.testing.expectEqualSlices(u32, &.{3}, try full.propose(&ctx2, 1));
++}
++
+ test "suffix lookup copies the continuation after a repeated n-gram" {
+     const gpa = std.testing.allocator;
+     var s = try SuffixLookup.init(gpa, .{ .ngram = 2, .min_match = 2 });
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index 25efc1496..4f16c22b2 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -256,6 +256,8 @@ pub const Stream = struct {
+     draft_chances: std.ArrayList(f64) = .empty, // last full head prices, retained through zero-row rounds
+     draft_chances_cut: ?usize = null, // first chance a cut left unknown (null: measured); a chances hook marks it
+     copy_width: ?u32 = null,
++    extend_misses: u8 = 0,
++    extend_skip: u8 = 0,
+ 
+     pub fn init(gpa: Allocator, spec: Spec) !Stream {
+         var s: Stream = .{
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+index 7d8bced68..741b36750 100644
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -32,6 +32,7 @@ pub const Plan = struct {
+     cost_probe_rows: ?u32 = null, // an unseen width selected for calibration, confirmed by a matching completed round
+     probe_rows: ?u32 = null, // a depth probe's rows this round: a lone window keeps them
+     context_copy: bool = false, // branch_from names a copied continuation appended to the head
++    copy_ext: bool = false, // copyExtend appended the copy rows from branch_from (the round is not a price sample)
+     copy_trusted: bool = true, // the copy is priced from cfg.copy_rate's prior (trustedCopy), else from short_rate's
+     deferred_copy: []const u32 = &.{}, // a full priced head may free room for this continuation
+     tried: bool = false, // the planner read the head's chain back to graft branches
+@@ -212,6 +213,12 @@ fn headTrunk(e: *Engine, s: *Stream, p: Plan, levels: usize) !?fill.Trunk {
+ 
+ /// A copy from the context backed by `enter_match` ids (Python `_copy_proposal`), else Recall's when it should pay.
+ pub fn copyProposal(e: *Engine, s: *Stream) !Copy {
++    if (e.cfg.copy_extend) return .{}; // copies only extend an agreeing head block (copyExtend), never take a round
++    return proposeCopy(e, s);
++}
++
++/// A copied continuation of the stream's context (or Recall's), whatever the copy_extend switch.
++fn proposeCopy(e: *Engine, s: *Stream) !Copy {
+     if (e.cfg.max_copy == 0 or s.force.items.len > 0 or (e.cfg.root_copies and s.root_copy_miss)) return .{};
+     const width: u32 = if (e.alone) (s.copy_width orelse e.cfg.first_copy) else e.cfg.first_copy;
+     const most = @min(@as(i64, width), s.draftRoom() - 1);
+@@ -228,6 +235,50 @@ pub fn copyProposal(e: *Engine, s: *Stream) !Copy {
+     return if (got.len >= 2) .{ .tokens = got, .recalled = true } else .{};
+ }
+ 
++/// Model.copy_extend: after allocation, a lone stream's head chain granted whole (cfg.most_drafts drafts)
++/// whose drafts equal its context copy's first tokens (SuffixLookup, a match of at least cfg.enter_match) gets the
++/// copy's next tokens appended as rows past the block, up to the exact width. The drafter's rows are untouched, so
++/// its yield cannot fall; the appended rows are paid only when the two predictors agree. Exact: the target verifies
++/// every row. Grammar and logprob streams, Recall copies and trees are left alone.
++pub fn copyExtend(e: *Engine, p: *Plan) !void {
++    if (!e.cfg.copy_extend or !e.alone or p.kind != .head or p.parents != null or p.context_copy or p.branch_from != 0) return;
++    const s = p.stream;
++    if (s.grammar != null or s.logprobs != null or s.force.items.len > 0) return;
++    const n = p.count();
++    if (n == 0 or n != e.cfg.most_drafts) return;
++    const limit: usize = @intCast(@max(1, @min(e.cfg.family_width, e.cfg.batch_rows, s.draftRoom())));
++    const room = limit -| (n + 1);
++    if (room == 0) return;
++    if (s.extend_skip > 0) {
++        s.extend_skip -= 1; // copy-free text: skip lookup after misses
++        return;
++    }
++    const copy = try proposeCopy(e, s);
++    if (copy.tokens.len == 0 or copy.recalled) {
++        s.extend_misses = @min(s.extend_misses + 1, 5);
++        s.extend_skip = @as(u8, 1) << @intCast(s.extend_misses - 1);
++    } else s.extend_misses = 0;
++    if (copy.recalled or copy.tokens.len <= n) return;
++    const a = e.arena.allocator();
++    var drafts = p.tokens;
++    if (p.held > 0) {
++        if (p.tokens.len != 0) return;
++        const read = e.backend.vtable.held orelse return;
++        const held = try a.alloc(u32, p.held);
++        try read(e.backend.ptr, s, held);
++        drafts = held;
++    }
++    if (!std.mem.eql(u32, drafts, copy.tokens[0..n])) return;
++    const extra = copy.tokens[n..@min(copy.tokens.len, n + room)];
++    p.tokens = try std.mem.concat(a, u32, &.{ drafts, extra });
++    p.held = 0;
++    p.branch_from = @intCast(n + 1);
++    p.context_copy = true; // the engine observes the copied rows (proposer, copy rate); drafter depths stop at the block
++    p.copy_ext = true;
++    p.copy_trusted = trustedCopy(s);
++    try trail.event(e, &.{ f("ev", trail.str("copy-extend")), f("stream", trail.str(s.id)), f("drafts", trail.int(n)), f("rows", trail.int(extra.len)) });
++}
++
+ pub fn copyAhead(ptr: *anyopaque, w: *const depth.Who) bool {
+     const e: *Engine = @ptrCast(@alignCast(ptr));
+     const s: *Stream = @ptrCast(@alignCast(w.stream.?));
+diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkling2/mini_backend.zig
+index 30383e6c2..079a41b49 100644
+--- a/zig/src/families/inkling2/mini_backend.zig
++++ b/zig/src/families/inkling2/mini_backend.zig
+@@ -22,6 +22,12 @@ pub const round_rows = mm.round_rows;
+ const ring = 1024;
+ /// The widest window a stream verifies: the pending row and seven drafts (DSpark's block).
+ pub const verify_rows = 8;
++/// Widest lone window: the drafter's block (verify_rows) plus TF_INKLING2_COPY_EXTEND's copied rows.
++pub const window_max = mm.window_rows;
++
++fn copyExtendOn() bool {
++    return @import("mini_dspark.zig").copyExtendOn();
++}
+ /// The taps a drafter may name: DSpark's, in its order.
+ pub const taps_wanted = [_]u32{ 5, 23, 41, 48 };
+ 
+@@ -132,7 +138,7 @@ const Lane = struct {
+ /// The positions a slot holds for a served window, in whole 1,024s, with room for a full window's last verify.
+ pub fn capacity(window: usize) !usize {
+     if (window == 0) return error.BadContext;
+-    return (try std.math.add(usize, window, 1023 + verify_rows)) / 1024 * 1024;
++    return (try std.math.add(usize, window, 1023 + window_max)) / 1024 * 1024;
+ }
+ 
+ /// A prompt and its reply fit `physical` positions.
+@@ -175,7 +181,7 @@ pub const Mini = struct {
+     bits_words: usize, // u32 a row's bits hold: the grammar's padded vocabulary (vocab_size), exactly
+     guard: cuda.DeviceBuffer, // a sampled grammar round's masked argmax a row (0xFFFFFFFF: nothing usable)
+     next: u64 = 0,
+-    held: ?cuda.DeviceBuffer = null, // every slot's own tapped rows, verify_rows a slot (once prepare_features)
++    held: ?cuda.DeviceBuffer = null, // every slot's own tapped rows, window_max a slot (once prepare_features)
+     vision: ?*mini_vision.Images = null,
+     dflash: ?*dflash.Drafter = null, // the DFlash2 drafter whose sampled drafts block verification reads
+     law: ?cuda.DeviceBuffer = null, // tf_law_rows' kept target laws, a round's rows (once a DFlash2 drafter attaches)
+@@ -254,7 +260,7 @@ pub const Mini = struct {
+         const copies = copyDrafts();
+         const sc: []const lanes.config.Cost = if (!sharedCostsOn()) &.{} else if (pricingV2On()) &shared_costs_v2 else if (repriceOn()) &shared_costs else &shared_costs_old;
+         const wc: []const lanes.config.Cost = if (loneCostsOn()) &lone_costs else &.{};
+-        return .{ .copy_drafts = copies, .exact_width = verify_rows, .gpu_tokens = false, .mtp = false, .speculate = false, .hidden_rows = true, .plain_share = true, .batch_rows = round_rows, .max_streams = @intCast(@min(x.m.slots, round_rows)), .shared_costs = sc, .window_costs = wc, .window_costs_lone = true };
++        return .{ .copy_drafts = copies or copyExtendOn(), .copy_extend = copyExtendOn(), .exact_width = if (copyExtendOn()) window_max else verify_rows, .gpu_tokens = false, .mtp = false, .speculate = false, .hidden_rows = true, .plain_share = true, .batch_rows = round_rows, .max_streams = @intCast(@min(x.m.slots, round_rows)), .shared_costs = sc, .window_costs = wc, .window_costs_lone = true };
+     }
+ 
+     /// A shared verify round's ms by total rows on one GB10 (TF_INKLING2_VERIFY_TRACE=1, 2026-11-26, FP8 attention,
+@@ -468,7 +474,7 @@ pub const Mini = struct {
+         const d = x.dflash orelse return null;
+         // copies (TF_INKLING2_COPY_DRAFTS=1) are proposals of their own (q a point mass): a copy that matched the
+         // drafter's tokens would take the selector's law, and whether BV ran would hang on the drafts. Keyed race only.
+-        if (copyDrafts()) return null;
++        if (copyDrafts() or copyExtendOn()) return null;
+         if (!l.sampled) return null;
+         const full = !bv.eligible(l.rule_host);
+         if (full and !(full_ok and bv.on() and bv.fullOn() and bv.fullEligible(l.rule_host) and x.x.draws.law_full_at_fn != null)) return null;
+@@ -813,7 +819,7 @@ pub const Mini = struct {
+             if (w.masks.len != 0) _ = try x.maskWords(w.masks, w.rows());
+             masked = masked or w.masks.len != 0;
+             const l = x.lanes.getPtr(w.stream) orelse return error.UnknownStream;
+-            if (w.rows() > verify_rows) return error.WindowTooWide;
++            if (w.rows() > window_max) return error.WindowTooWide;
+             l.base = l.len;
+             l.rows.clearRetainingCapacity();
+             try l.rows.append(x.gpa, w.pending);
+@@ -911,10 +917,10 @@ pub const Mini = struct {
+ 
+     /// Rows [row, row + n) of the last forward's taps as the slot's own rows at positions [at, at + n).
+     fn holdRows(x: *Mini, l: *Lane, row: usize, at: u64, n: usize) !void {
+-        if (n > verify_rows) return error.WindowTooWide;
++        if (n > window_max) return error.WindowTooWide;
+         const rb = x.m.tapRowBytes();
+         const h = x.held orelse return error.UnpreparedInkling2Taps;
+-        try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(h.ptr + l.slot * verify_rows * rb, x.m.taps + row * rb, n * rb, x.s.handle), "cuMemcpyDtoDAsync");
++        try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(h.ptr + l.slot * window_max * rb, x.m.taps + row * rb, n * rb, x.s.handle), "cuMemcpyDtoDAsync");
+         l.held_at = at;
+         l.held_rows = n;
+     }
+@@ -929,7 +935,7 @@ pub const Mini = struct {
+         const x = self(ptr);
+         try validTaps(taps);
+         if (x.lanes.count() != 0) return error.TapsAfterStreams;
+-        if (x.held == null) x.held = try cuda.DeviceBuffer.alloc(x.d, x.m.slots * verify_rows * x.m.tapRowBytes());
++        if (x.held == null) x.held = try cuda.DeviceBuffer.alloc(x.d, x.m.slots * window_max * x.m.tapRowBytes());
+         x.m.dropGraphs();
+         x.m.taps_on = true;
+     }
+@@ -946,7 +952,7 @@ pub const Mini = struct {
+         if (count == 0) return f;
+         if (start >= l.held_at and start + count <= l.held_at + l.held_rows) {
+             var out = f;
+-            out.buffer = x.held.?.ptr + l.slot * verify_rows * rb;
++            out.buffer = x.held.?.ptr + l.slot * window_max * rb;
+             out.offset = (start - l.held_at) * rb;
+             return out;
+         }
+diff --git a/zig/src/families/inkling2/mini_dflash.zig b/zig/src/families/inkling2/mini_dflash.zig
+index 24dcd248c..806f11fc5 100644
+--- a/zig/src/families/inkling2/mini_dflash.zig
++++ b/zig/src/families/inkling2/mini_dflash.zig
+@@ -813,7 +813,7 @@ pub const Drafter = struct {
+     fn factsFn(ptr: *anyopaque) dr.Facts {
+         const x = self(ptr);
+         const costs: []const HoldCost = if (!costsOn()) &.{} else if (pricingV2On()) &hold_costs_v2 else if (repriceOn()) &hold_costs else &hold_costs_old;
+-        return .{ .depth = depth, .step_ms = 0, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = laneBytes(), .hold_costs = costs, .chances = x.chances, .slack = if (x.chances) depth else 0, .confidence_floor = confidence(), .fresh_holds = x.vcap, .fresh_lone = x.vcap };
++        return .{ .depth = depth, .step_ms = 0, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = laneBytes(), .hold_costs = costs, .chances = x.chances, .slack = if (x.chances) depth else 0, .confidence_floor = confidence(), .fresh_holds = x.vcap, .fresh_lone = x.vcap, .copy_match = if (@import("mini_dspark.zig").copyExtendOn()) @import("mini_dspark.zig").copy_extend_match else 0 };
+     }
+ 
+     fn openFn(ptr: *anyopaque, s: *Stream) anyerror!void {
+diff --git a/zig/src/families/inkling2/mini_dspark.zig b/zig/src/families/inkling2/mini_dspark.zig
+index b9d816e3c..26a3a49c0 100644
+--- a/zig/src/families/inkling2/mini_dspark.zig
++++ b/zig/src/families/inkling2/mini_dspark.zig
+@@ -294,6 +294,17 @@ fn supersedes(old_from: u64, old_end: u64, old_tokens: []const u32, from: u64, e
+ /// TF_INKLING2_DRAFT_KEEP=0: a prompt resumed from the target's prompt cache drafts from the resumed rows alone, as
+ /// before. Default on: a free slot keeps its last stream's context, and a stream whose restored prompt matches it
+ /// attends that context instead of starting cold (proposals only; the target verifies every draft).
++pub const copy_extend_match: i64 = 12;
++
++/// TF_INKLING2_COPY_EXTEND=1 (default 0): agreement-gated 16-row copy extension on lone whole-block rounds.
++pub fn copyExtendOn() bool {
++    const S = struct {
++        var v: ?bool = null;
++    };
++    if (S.v == null) S.v = if (std.c.getenv("TF_INKLING2_COPY_EXTEND")) |e| e[0] == '1' else false;
++    return S.v.?;
++}
++
+ fn keepOn() bool {
+     const S = struct {
+         var v: ?bool = null;
+@@ -840,7 +851,7 @@ pub const Drafter = struct {
+         const x = self(ptr);
+         const fp8 = fp8HeadOn();
+         const costs: []const HoldCost = if (!costsOn()) &.{} else if (batchOn()) (if (fp8) &batched_costs8 else &batched_costs) else (if (fp8) &serial_costs8 else &serial_costs);
+-        return .{ .depth = depth, .step_ms = 0, .fixed_block = true, .plain_guard = true, .batched = batchOn(), .stream_bytes = x.streamBytes(), .hold_costs = costs };
++        return .{ .depth = depth, .step_ms = 0, .fixed_block = true, .plain_guard = true, .batched = batchOn(), .stream_bytes = x.streamBytes(), .hold_costs = costs, .copy_match = if (copyExtendOn()) copy_extend_match else 0 };
+     }
+ 
+     fn openFn(ptr: *anyopaque, s: *Stream) anyerror!void {
+diff --git a/zig/src/families/inkling2/mini_native.zig b/zig/src/families/inkling2/mini_native.zig
+index 6e9241e11..6724cac85 100644
+--- a/zig/src/families/inkling2/mini_native.zig
++++ b/zig/src/families/inkling2/mini_native.zig
+@@ -133,7 +133,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     return .{
+         .backend = own.b.backend(),
+         .facts = own.b.facts(),
+-        .rows = be.verify_rows,
++        .rows = if (dspark.copyExtendOn()) be.window_max else be.verify_rows,
+         .stream_bytes = own.m.streamBytes(),
+         .free_streams = @intCast(n),
+         .ctx = own,
+@@ -145,7 +145,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+             .scratch = (1 + mini_pages.pool_cap + p.g.slots * p.g.slotPlanes() * p.keep) * p.g.page_bytes, // zero page, pool, kept slot pages
+             .token_bytes = p.g.bytesAt(1) / p.g.rowsPerPage() + (if (own.draft_pages) @as(usize, dspark.page_token_bytes) else 0),
+             .page_tokens = @intCast(p.g.rowsPerPage()),
+-            .lookahead = be.verify_rows,
++            .lookahead = if (dspark.copyExtendOn()) be.window_max else be.verify_rows,
+         } else null,
+     };
+ }

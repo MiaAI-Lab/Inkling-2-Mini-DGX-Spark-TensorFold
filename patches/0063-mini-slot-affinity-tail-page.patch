@@ -1,0 +1,903 @@
+diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkling2/mini_backend.zig
+index 079a41b49..e61ce385c 100644
+--- a/zig/src/families/inkling2/mini_backend.zig
++++ b/zig/src/families/inkling2/mini_backend.zig
+@@ -28,6 +28,22 @@ pub const window_max = mm.window_rows;
+ fn copyExtendOn() bool {
+     return @import("mini_dspark.zig").copyExtendOn();
+ }
++
++pub fn slotAffinityOn() bool {
++    const S = struct {
++        var v: ?bool = null;
++    };
++    if (S.v == null) S.v = if (std.c.getenv("TF_INKLING2_SLOT_AFFINITY")) |e| e[0] != '0' else true;
++    return S.v.?;
++}
++
++pub fn tailPageOn() bool {
++    const S = struct {
++        var v: ?bool = null;
++    };
++    if (S.v == null) S.v = if (std.c.getenv("TF_INKLING2_TAIL_PAGE")) |e| e[0] != '0' else true;
++    return S.v.?;
++}
+ /// The taps a drafter may name: DSpark's, in its order.
+ pub const taps_wanted = [_]u32{ 5, 23, 41, 48 };
+ 
+@@ -163,6 +179,7 @@ const BvStats = struct {
+ };
+ 
+ pub const Mini = struct {
++    engine_thread: ?std.Thread.Id = null,
+     gpa: std.mem.Allocator,
+     d: *const cuda.Driver,
+     m: *mm.Model,
+@@ -266,9 +283,9 @@ pub const Mini = struct {
+     /// A shared verify round's ms by total rows on one GB10 (TF_INKLING2_VERIFY_TRACE=1, 2026-11-26, FP8 attention,
+     /// wide graphs, DFlash2, extended through 64 rows). TF_INKLING2_REPRICE=0 restores the 2026-11-23 table.
+     const shared_costs = [_]lanes.config.Cost{
+-        .{ .width = 1, .ms = 30.1 },  .{ .width = 2, .ms = 38.3 },  .{ .width = 3, .ms = 45.8 },  .{ .width = 4, .ms = 50.6 },
+-        .{ .width = 8, .ms = 60.5 },  .{ .width = 12, .ms = 72.0 }, .{ .width = 16, .ms = 76.0 }, .{ .width = 20, .ms = 81.0 },
+-        .{ .width = 24, .ms = 88.7 }, .{ .width = 32, .ms = 95.0 }, .{ .width = 40, .ms = 99.0 }, .{ .width = 48, .ms = 103.4 },
++        .{ .width = 1, .ms = 30.1 },   .{ .width = 2, .ms = 38.3 },   .{ .width = 3, .ms = 45.8 },  .{ .width = 4, .ms = 50.6 },
++        .{ .width = 8, .ms = 60.5 },   .{ .width = 12, .ms = 72.0 },  .{ .width = 16, .ms = 76.0 }, .{ .width = 20, .ms = 81.0 },
++        .{ .width = 24, .ms = 88.7 },  .{ .width = 32, .ms = 95.0 },  .{ .width = 40, .ms = 99.0 }, .{ .width = 48, .ms = 103.4 },
+         .{ .width = 56, .ms = 108.8 }, .{ .width = 64, .ms = 112.0 },
+     };
+ 
+@@ -276,10 +293,10 @@ pub const Mini = struct {
+     /// prompt kernels and native e4m3x2 tiles): the fewest-stream median at each row count, so the per-stream-count
+     /// residual the rule adds stays non-negative. 56 and 64 rows extend the 40-50 row slope.
+     const shared_costs_v2 = [_]lanes.config.Cost{
+-        .{ .width = 1, .ms = 24.0 },  .{ .width = 2, .ms = 32.0 },  .{ .width = 3, .ms = 34.2 },  .{ .width = 4, .ms = 38.3 },
+-        .{ .width = 5, .ms = 42.3 },  .{ .width = 6, .ms = 45.3 },  .{ .width = 7, .ms = 48.1 },  .{ .width = 8, .ms = 50.8 },
+-        .{ .width = 9, .ms = 52.4 },  .{ .width = 10, .ms = 55.6 }, .{ .width = 12, .ms = 59.5 }, .{ .width = 16, .ms = 70.7 },
+-        .{ .width = 20, .ms = 79.4 }, .{ .width = 24, .ms = 87.0 }, .{ .width = 28, .ms = 94.5 }, .{ .width = 32, .ms = 100.5 },
++        .{ .width = 1, .ms = 24.0 },   .{ .width = 2, .ms = 32.0 },   .{ .width = 3, .ms = 34.2 },   .{ .width = 4, .ms = 38.3 },
++        .{ .width = 5, .ms = 42.3 },   .{ .width = 6, .ms = 45.3 },   .{ .width = 7, .ms = 48.1 },   .{ .width = 8, .ms = 50.8 },
++        .{ .width = 9, .ms = 52.4 },   .{ .width = 10, .ms = 55.6 },  .{ .width = 12, .ms = 59.5 },  .{ .width = 16, .ms = 70.7 },
++        .{ .width = 20, .ms = 79.4 },  .{ .width = 24, .ms = 87.0 },  .{ .width = 28, .ms = 94.5 },  .{ .width = 32, .ms = 100.5 },
+         .{ .width = 36, .ms = 106.0 }, .{ .width = 40, .ms = 107.0 }, .{ .width = 44, .ms = 110.5 }, .{ .width = 48, .ms = 114.0 },
+         .{ .width = 56, .ms = 121.0 }, .{ .width = 64, .ms = 128.0 },
+     };
+@@ -292,8 +309,8 @@ pub const Mini = struct {
+     }
+ 
+     const shared_costs_old = [_]lanes.config.Cost{
+-        .{ .width = 1, .ms = 30.1 },  .{ .width = 2, .ms = 38.3 },  .{ .width = 3, .ms = 45.8 },  .{ .width = 4, .ms = 50.6 },
+-        .{ .width = 8, .ms = 60.5 },  .{ .width = 12, .ms = 72.0 }, .{ .width = 16, .ms = 76.0 }, .{ .width = 20, .ms = 81.0 },
++        .{ .width = 1, .ms = 30.1 },  .{ .width = 2, .ms = 38.3 },   .{ .width = 3, .ms = 45.8 },  .{ .width = 4, .ms = 50.6 },
++        .{ .width = 8, .ms = 60.5 },  .{ .width = 12, .ms = 72.0 },  .{ .width = 16, .ms = 76.0 }, .{ .width = 20, .ms = 81.0 },
+         .{ .width = 24, .ms = 88.7 }, .{ .width = 32, .ms = 102.8 },
+     };
+ 
+@@ -567,6 +584,32 @@ pub const Mini = struct {
+         return std.mem.indexOfScalar(bool, x.free, true);
+     }
+ 
++    fn slotFor(x: *const Mini, s: *const Stream) ?usize {
++        const pg = x.m.pages orelse return x.freeSlot();
++        if (!slotAffinityOn()) return x.freeSlot();
++        const sp: ?*const @import("mini_pages.zig").Snapshot = if (s.reuse.saved) |saved| blk: {
++            const k: *const snap.Saved = @ptrCast(@alignCast(saved));
++            break :blk if (k.pages) |*v| v else null;
++        } else null;
++        if (sp) |v| if (bestSlot(x, pg, v, true)) |i| return i;
++        for (x.free, 0..) |f, i| if (f and !pg.isParked(i)) return i;
++        if (sp) |v| if (bestSlot(x, pg, v, false)) |i| return i;
++        return x.freeSlot();
++    }
++
++    fn bestSlot(x: *const Mini, pg: anytype, v: anytype, tail: bool) ?usize {
++        var at: ?usize = null;
++        var most: usize = 0;
++        for (x.free, 0..) |f, i| {
++            if (!f) continue;
++            const o = pg.overlap(i, v);
++            if ((tail and !o.tail) or o.pages <= most) continue;
++            at = i;
++            most = o.pages;
++        }
++        return at;
++    }
++
+     /// Whether a request could start now: a free slot; one that never fits passes (its open refuses it).
+     pub fn admits(x: *const Mini, prompt: usize, max_new: usize) bool {
+         if (!fits(x.m.context, prompt, max_new)) return true;
+@@ -580,9 +623,11 @@ pub const Mini = struct {
+         if (s.images.len > 0 and x.vision == null) return error.Inkling2MiniImages;
+         if (s.images.len == 0 and std.mem.indexOfScalar(u32, p, x.image_token) != null) return error.Inkling2MiniImages;
+         if (!fits(x.m.context, p.len, @as(usize, s.max_new))) return error.PastContext;
++        if (x.engine_thread == null) x.engine_thread = std.Thread.getCurrentId();
++        if (x.m.pages) |pg| pg.reclaimIdle(x.s);
+         const got = try x.lanes.getOrPut(x.gpa, s);
+         if (!got.found_existing) {
+-            const slot = x.freeSlot() orelse {
++            const slot = x.slotFor(s) orelse {
+                 x.lanes.removeByPtr(got.key_ptr);
+                 return error.NoFreeSlot;
+             };
+@@ -644,6 +689,10 @@ pub const Mini = struct {
+ 
+     pub fn dropState(x: *Mini, k: *snap.Saved) void {
+         snap.drop(x.gpa, x.s, k);
++        if (x.m.pages) |pg| {
++            pg.reclaim_due.store(true, .release);
++            if (x.engine_thread != null and x.engine_thread.? == std.Thread.getCurrentId()) pg.reclaimIdle(x.s);
++        }
+     }
+ 
+     /// TF_INKLING2_PROMPT_TRIM=0: disable skipping unread last-visit prompt rows and expired drafter context.
+@@ -989,8 +1038,11 @@ pub const Mini = struct {
+         if (x.lanes.fetchRemove(s)) |entry| {
+             var l = entry.value;
+             if (x.vision) |v| v.clear(l.slot);
+-            // shared KV: the stream's pages go back to the pool (its snapshots keep theirs)
+-            if (x.m.pages) |pg| pg.releaseSlot(x.s, l.slot, pg.keep) catch |e| std.log.err("Inkling 2 Mini: releasing slot {d}'s KV pages: {s}", .{ l.slot, @errorName(e) });
++            if (x.m.pages) |pg| {
++                pg.reclaimIdle(x.s);
++                const err = if (slotAffinityOn()) pg.park(x.s, l.slot, pg.keep) else pg.releaseSlot(x.s, l.slot, pg.keep);
++                err catch |e| std.log.err("Inkling 2 Mini: releasing slot {d}'s KV pages: {s}", .{ l.slot, @errorName(e) });
++            }
+             x.free[l.slot] = true;
+             l.rows.deinit(x.gpa);
+         }
+diff --git a/zig/src/families/inkling2/mini_native.zig b/zig/src/families/inkling2/mini_native.zig
+index 6724cac85..45415bf16 100644
+--- a/zig/src/families/inkling2/mini_native.zig
++++ b/zig/src/families/inkling2/mini_native.zig
+@@ -126,6 +126,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     own.m.vision = own.v;
+     own.b.vision = own.v;
+     if (own.v) |vis| std.log.info("Inkling 2 Mini vision: {d} layers, {d:.2} GiB weights, up to {d} image tokens / {d} images", .{ vis.c.layers, gib(vis.w.bytes), vis.limits.image_tokens, vis.limits.max_images });
++    if (own.m.pages) |p| p.tail_page = be.slotAffinityOn() and be.tailPageOn();
+     if (own.m.pages) |p| std.log.info("Inkling 2 Mini shared KV: whole caches on {d} MiB pages, {d} positions a page, {d:.2} GiB a full window, leased per request", .{ p.g.page_bytes >> 20, p.g.rowsPerPage(), gib(p.g.bytesAt(context)) });
+     own.draft_pages = own.m.pages != null and dspark.pagesOn();
+     if (own.draft_pages) std.log.info("Inkling 2 Mini shared KV: a DSpark drafter's global ring on pages too, {d} bytes a token leased with the target's ({d:.2} GiB more a full window)", .{ dspark.page_token_bytes, gib(dspark.page_token_bytes * context) });
+diff --git a/zig/src/families/inkling2/mini_pages.zig b/zig/src/families/inkling2/mini_pages.zig
+index 8a91426e0..559dec3ec 100644
+--- a/zig/src/families/inkling2/mini_pages.zig
++++ b/zig/src/families/inkling2/mini_pages.zig
+@@ -126,6 +126,7 @@ pub const Snapshot = struct {
+         p.unlockPool();
+         for (s.pages) |page| page.release(p);
+         p.a.free(s.pages);
++        p.reclaim_due.store(true, .release); // a parked slot may now map pages no kept state holds
+     }
+ };
+ 
+@@ -155,7 +156,17 @@ pub const Pages = struct {
+     /// TF_INKLING2_SNAP_SHARE_PARTIAL=1 (dev: to exercise copy on write): snapshots hold the partly filled last page too
+     /// instead of copying its rows, so a restored slot's first write copies that page.
+     share_partial: bool = false,
++    /// TF_INKLING2_TAIL_PAGE (with slot affinity; 0: earlier): the pages a slot keeps of its own between prompts are its
++    /// lowest ones a plane, wherever they lie, not only those below `keep`. A returning conversation's whole pages are
++    /// its kept states' (shared), so its own page is the partly filled one past them, where its next turn writes: kept
++    /// at the stream's end and through the restore, that turn maps nothing. Still at most `keep` own pages a plane.
++    tail_page: bool = false,
+     trace: bool = false,
++    /// Slots parked by `park` (bit per slot): idle, still mapping the pages their snapshots share, so the conversation's
++    /// next turn restores into the same slot without remapping them (TF_INKLING2_SLOT_AFFINITY).
++    parked: u64 = 0,
++    /// A snapshot was dropped since the last `reclaimIdle` (set on any thread; the engine's reclaims at a safe point).
++    reclaim_due: std.atomic.Value(bool) = .init(false),
+     /// The trace's name for these pages ("KV": the target's caches; the DSpark drafter names its global ring).
+     label: []const u8 = "KV",
+     stats: struct { ns: [3]u64 = @splat(0), calls: [3]u64 = @splat(0), fresh: u64 = 0, copies: u64 = 0, released: u64 = 0, drains: u64 = 0 } = .{},
+@@ -168,6 +179,7 @@ pub const Pages = struct {
+         errdefer vmm.close();
+         const g: Geometry = .{ .visits = visits, .slots = slots, .heads = heads, .ring = ring, .page_bytes = vmm.granularity };
+         if (ring * row_bytes % g.page_bytes != 0) return error.Inkling2PagesUnaligned;
++        if (slots > 64) return error.Inkling2PageRange; // `parked` is a bit a slot
+         const mapped = try a.alloc(?*Page, g.planes() * g.pagesPerPlane());
+         errdefer a.free(mapped);
+         @memset(mapped, null);
+@@ -319,6 +331,7 @@ pub const Pages = struct {
+ 
+     /// `slot`'s positions [start, end) are about to be written: each page they reach becomes the slot's own.
+     pub fn ensure(p: *Pages, s: cuda.Stream, slot: usize, start: usize, end: usize) !void {
++        p.reclaimIdle(s); // before any forward: no page a parked slot maps outlives the last kept state holding it
+         if (start >= end) return;
+         if (end > p.g.ring or slot >= p.g.slots) return error.Inkling2PageRange;
+         const t0 = if (p.trace) clockNs() else 0;
+@@ -353,14 +366,34 @@ pub const Pages = struct {
+     /// a snapshot shares is swapped for one of the slot's own, so the next prompt writes its first rows without
+     /// mapping anything (`keep` 0: everything back, as before a restore). The stream is synchronized first.
+     pub fn releaseSlot(p: *Pages, s: cuda.Stream, slot: usize, keep: usize) !void {
++        return p.releaseExcept(s, slot, keep, null, null);
++    }
++
++    /// Whether a page of the slot's own (no other holder) at index `n` of a plane stays mapped between prompts, as one
++    /// of the `keep` a plane the ledger's scratch budgets; `own` counts the plane's pages kept so far (lowest first).
++    fn keepsOwn(p: *const Pages, page: *const Page, n: usize, keep: usize, own: *usize) bool {
++        if (page.refs.load(.acquire) != 1) return false;
++        if (!p.tail_page) return n < keep;
++        if (own.* >= keep) return false;
++        own.* += 1;
++        return true;
++    }
++
++    /// `releaseSlot`, but a page `saved` holds at the same index stays mapped (restore maps it there anyway), and so does
++    /// a page of the slot's own at index `tail` (where the restored state's next row goes: restore writes it anyway).
++    fn releaseExcept(p: *Pages, s: cuda.Stream, slot: usize, keep: usize, saved: ?*const Snapshot, tail: ?usize) !void {
+         const t0 = if (p.trace) clockNs() else 0;
++        p.parked &= ~(@as(u64, 1) << @intCast(slot));
++        const count = if (saved) |sv| p.snapPages(sv.at) else 0;
+         var drained = false;
+         for (0..p.g.slotPlanes()) |j| {
+             const pl = p.g.slotPlane(slot, j);
+             for (0..p.g.pagesPerPlane()) |n| {
+                 const i = p.g.pageIndex(pl, n);
+                 const page = p.mapped[i] orelse continue;
++                if (saved) |sv| if (n < count and sv.pages[j * count + n] == page) continue; // already the snapshot's
+                 if (n < keep and page.refs.load(.acquire) == 1) continue; // the slot's own: kept for its next prompt
++                if (tail) |t| if (n == t and page.refs.load(.acquire) == 1) continue; // the slot's own where it writes next
+                 if (!drained) {
+                     try s.synchronize();
+                     drained = true;
+@@ -385,9 +418,109 @@ pub const Pages = struct {
+                 } else try p.mapZero(i);
+             }
+         }
++        p.reclaim_due.store(true, .release); // a parked slot may now hold alone a page this one shared
++        if (p.trace) p.note(.release, t0);
++    }
++
++    /// The kept states holding `page` (the prompt cache's count, under the pool lock): 0 once none can restore it.
++    fn snapsOf(p: *Pages, page: *const Page) u32 {
++        p.lockPool();
++        defer p.unlockPool();
++        return page.snaps;
++    }
++
++    /// A stream's end with slot affinity: the pages a kept state holds stay mapped (no unmap now, none when the
++    /// conversation's next turn restores into this slot); every other page goes back as in `releaseSlot`. Nothing writes
++    /// a parked slot's pages: a cold prompt here releases them first, a restore keeps only its own state's, and
++    /// `reclaimIdle` unmaps a page once no kept state holds it, however many slots map it.
++    pub fn park(p: *Pages, s: cuda.Stream, slot: usize, keep: usize) !void {
++        const t0 = if (p.trace) clockNs() else 0;
++        var drained = false;
++        var held = false;
++        for (0..p.g.slotPlanes()) |j| {
++            const pl = p.g.slotPlane(slot, j);
++            var own: usize = 0;
++            for (0..p.g.pagesPerPlane()) |n| {
++                const i = p.g.pageIndex(pl, n);
++                const page = p.mapped[i] orelse continue;
++                if (p.snapsOf(page) > 0) { // a kept state's: stays for the next turn
++                    held = true;
++                    continue;
++                }
++                if (p.keepsOwn(page, n, keep, &own)) continue; // the slot's own, kept for its next prompt
++                if (!drained) {
++                    try s.synchronize(); // the stream's last work may still read its pages
++                    drained = true;
++                }
++                try p.vmm.unmapPhysical(p.d, p.address(i), p.g.page_bytes);
++                p.mapped[i] = null;
++                page.release(p);
++                p.stats.released += 1;
++                try p.mapZero(i);
++            }
++        }
++        const bit = @as(u64, 1) << @intCast(slot);
++        p.parked = if (held) p.parked | bit else p.parked & ~bit;
++        p.reclaim_due.store(true, .release); // another parked slot may now map pages no kept state holds
+         if (p.trace) p.note(.release, t0);
+     }
+ 
++    /// On the engine's thread, after a kept state was dropped or a slot released (`reclaim_due`): every parked slot's
++    /// page no kept state holds goes back, whoever else maps it (a parked slot is idle; `s` is synchronized first, once).
++    /// A slot left holding no kept state's page is parked no more.
++    pub fn reclaimIdle(p: *Pages, s: cuda.Stream) void {
++        if (!p.reclaim_due.swap(false, .acq_rel) or p.parked == 0) return;
++        var drained = false;
++        for (0..p.g.slots) |slot| {
++            const bit = @as(u64, 1) << @intCast(slot);
++            if (p.parked & bit == 0) continue;
++            var held = false;
++            for (0..p.g.slotPlanes()) |j| {
++                const pl = p.g.slotPlane(slot, j);
++                var own: usize = 0;
++                for (0..p.g.pagesPerPlane()) |n| {
++                    const i = p.g.pageIndex(pl, n);
++                    const page = p.mapped[i] orelse continue;
++                    if (p.snapsOf(page) > 0) {
++                        held = true;
++                        continue;
++                    }
++                    if (p.keepsOwn(page, n, p.keep, &own)) continue; // the slot's own pages it keeps
++                    if (!drained) {
++                        s.synchronize() catch |e| std.log.err("Inkling {s} pages: synchronizing before a reclaim: {s}", .{ p.label, @errorName(e) });
++                        drained = true;
++                    }
++                    p.vmm.unmapPhysical(p.d, p.address(i), p.g.page_bytes) catch |e| {
++                        std.log.err("Inkling {s} pages: unmapping a parked page: {s}", .{ p.label, @errorName(e) });
++                        held = true; // still mapped: the slot stays parked, a later reclaim tries again
++                        continue;
++                    };
++                    p.mapped[i] = null;
++                    page.release(p);
++                    p.stats.released += 1;
++                    p.mapZero(i) catch |e| std.log.err("Inkling {s} pages: the zero page: {s}", .{ p.label, @errorName(e) });
++                }
++            }
++            if (!held) p.parked &= ~bit;
++        }
++    }
++
++    pub const Overlap = struct { pages: usize = 0, tail: bool = false };
++
++    /// How many of `saved`'s pages parked `slot` maps at their indices (plane 0; every plane's pages follow it), and
++    /// whether that includes `saved`'s last page: the conversation's own tail, not a prefix other conversations share.
++    pub fn overlap(p: *const Pages, slot: usize, saved: *const Snapshot) Overlap {
++        if (p.parked & (@as(u64, 1) << @intCast(slot)) == 0 or saved.from != p) return .{};
++        const count = p.snapPages(saved.at);
++        var n: usize = 0;
++        for (0..count) |k| n += @intFromBool(p.mapped[p.g.pageIndex(p.g.slotPlane(slot, 0), k)] == saved.pages[k]);
++        return .{ .pages = n, .tail = count > 0 and p.mapped[p.g.pageIndex(p.g.slotPlane(slot, 0), count - 1)] == saved.pages[count - 1] };
++    }
++
++    pub fn isParked(p: *const Pages, slot: usize) bool {
++        return p.parked & (@as(u64, 1) << @intCast(slot)) != 0;
++    }
++
+     pub const Stat = enum { ensure, release, restore };
+ 
+     fn clockNs() u64 {
+@@ -455,14 +588,21 @@ pub const Pages = struct {
+         if (saved.pages.len != count * p.g.slotPlanes()) return error.Inkling2PageRange;
+         const t0 = if (p.trace) clockNs() else 0;
+         defer if (p.trace) p.note(.restore, t0);
+-        try p.releaseSlot(s, slot, p.keep);
+-        try s.synchronize();
++        // a slot's own first page under the state's would only be swapped for the state's below: none kept there; with
++        // tail_page, its own page where the state's next row goes stays (restore copies the state's rows into it)
++        const tail: ?usize = if (p.tail_page and p.keep > 0 and !p.share_partial and count < p.g.pagesPerPlane()) count else null;
++        try p.releaseExcept(s, slot, if (count >= p.keep) 0 else p.keep, saved, tail);
++        var drained = false;
+         for (0..p.g.slotPlanes()) |j| {
+             const pl = p.g.slotPlane(slot, j);
+             for (0..count) |n| {
+                 const i = p.g.pageIndex(pl, n);
+                 const page = saved.pages[j * count + n];
+-                if (p.mapped[i] == page) continue; // already this snapshot's page
++                if (p.mapped[i] == page) continue; // already this snapshot's page (slot affinity): nothing to do
++                if (!drained) {
++                    try s.synchronize(); // nothing queued may still read a page being replaced
++                    drained = true;
++                }
+                 // unmapped before a page of the slot's own goes back: a pooled handle is never still mapped here
+                 try p.vmm.unmapPhysical(p.d, p.address(i), p.g.page_bytes);
+                 if (p.mapped[i]) |own| { // a kept page of the slot's own goes back for the shared one
+@@ -500,10 +640,14 @@ test "Mini's whole caches: 8 visits a slot take 32 KiB a position, in whole 2 Mi
+ const FakeVmm = struct {
+     const va0: u64 = 1 << 40;
+     const page: u64 = 2 << 20;
+-    var maps: [160]u64 = undefined; // per page index (copy addresses past the slots'): the mapped handle (0: unmapped)
+-    var live: [256]bool = undefined; // handle -> created and not released
+-    var tags: [256]u32 = undefined; // handle -> what its rows hold (a copy carries the source's)
++    var maps: [512]u64 = undefined; // per page index (copy addresses past the slots'): the mapped handle (0: unmapped)
++    var live: [8192]bool = undefined; // handle -> created and not released
++    var tags: [8192]u32 = undefined; // handle -> what its rows hold (a copy carries the source's)
+     var copies: usize = 0;
++    var unmaps: usize = 0;
++    var mapn: usize = 0; // map calls (each with its access set, as mapPhysicalAccess does)
++    var released: usize = 0; // physical pages given back to the driver
++    var syncs: usize = 0;
+     var next: u64 = 1;
+     var fail_create: bool = false;
+     var fail_unmap: bool = false;
+@@ -513,6 +657,10 @@ const FakeVmm = struct {
+         @memset(&live, false);
+         @memset(&tags, 0);
+         copies = 0;
++        unmaps = 0;
++        mapn = 0;
++        released = 0;
++        syncs = 0;
+         next = 1;
+         fail_create = false;
+         fail_unmap = false;
+@@ -529,23 +677,27 @@ const FakeVmm = struct {
+     }
+     fn release(h: u64) callconv(.c) cuda.abi.Result {
+         live[h] = false;
++        released += 1;
+         return cuda.abi.success;
+     }
+     fn map(addr: u64, _: usize, _: usize, h: u64, _: c_ulonglong) callconv(.c) cuda.abi.Result {
+         if (maps[index(addr)] != 0 or !live[h]) return 1;
+         maps[index(addr)] = h;
++        mapn += 1;
+         return cuda.abi.success;
+     }
+     fn unmap(addr: u64, _: usize) callconv(.c) cuda.abi.Result {
+         if (fail_unmap) return cuda.abi.error_not_ready;
+         if (maps[index(addr)] == 0) return 1;
+         maps[index(addr)] = 0;
++        unmaps += 1;
+         return cuda.abi.success;
+     }
+     fn access(_: u64, _: usize, _: *const anyopaque, _: usize) callconv(.c) cuda.abi.Result {
+         return cuda.abi.success;
+     }
+     fn sync(_: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
++        syncs += 1;
+         return cuda.abi.success;
+     }
+     fn copy(dst: u64, src: u64, _: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
+@@ -559,6 +711,11 @@ const FakeVmm = struct {
+ 
+     /// Pages over the fake: 1 visit, 2 slots, 1 key head, 2 pages a plane (4 planes, 8 page addresses).
+     fn open(a: A, d: *cuda.Driver) !*Pages {
++        return openWith(a, d, 2, 2);
++    }
++
++    /// Pages over the fake with `slots` slots of `pages` pages a plane (1 visit, 1 key head: 2 planes a slot).
++    fn openWith(a: A, d: *cuda.Driver, slots: usize, pages: usize) !*Pages {
+         reset();
+         d.api.cuStreamSynchronize = sync;
+         d.api.cuMemcpyDtoDAsync_v2 = @ptrCast(&copy);
+@@ -573,7 +730,8 @@ const FakeVmm = struct {
+         v.granularity = page;
+         v.va = va0;
+         v.va_len = maps.len * page;
+-        const g: Geometry = .{ .visits = 1, .slots = 2, .heads = 1, .ring = 2 * page / row_bytes, .page_bytes = page };
++        const g: Geometry = .{ .visits = 1, .slots = slots, .heads = 1, .ring = pages * page / row_bytes, .page_bytes = page };
++        if (g.planes() * g.pagesPerPlane() + batch > maps.len) return error.Inkling2PageRange;
+         const p = try a.create(Pages);
+         const mapped = try a.alloc(?*Page, g.planes() * g.pagesPerPlane());
+         @memset(mapped, null);
+@@ -708,3 +866,450 @@ test "shared KV pages: copy on write gives the writer a copy and leaves the snap
+     try FakeVmm.consistent(p);
+     try std.testing.expect(p.pooled >= 2 * p.g.slotPlanes());
+ }
++
++test "slot affinity: a parked slot keeps its snapshot's pages, a restore into it remaps nothing, a dropped snapshot's pages go back" {
++    const t = std.testing;
++    const a = std.testing.allocator;
++    var d: cuda.Driver = undefined;
++    const p = try FakeVmm.open(a, &d);
++    defer FakeVmm.close(p);
++    const s: cuda.Stream = .{ .d = &d, .handle = null };
++    const rows = p.g.rowsPerPage();
++    try p.ensure(s, 0, 0, 2 * rows); // slot 0's prompt and reply over both pages a plane
++    const snap = try p.snapshot(0, rows + 5); // a kept state: the first page a plane whole, the rest copied
++    // the stream ends: the shared page stays mapped, its own second page goes back
++    try p.park(s, 0, p.keep);
++    try FakeVmm.consistent(p);
++    try t.expect(p.overlap(0, &snap).tail and p.overlap(1, &snap).pages == 0);
++    for (0..p.g.slotPlanes()) |j| {
++        try t.expectEqual(snap.pages[j], p.mapped[p.g.pageIndex(p.g.slotPlane(0, j), 0)].?);
++        try t.expectEqual(@as(?*Page, null), p.mapped[p.g.pageIndex(p.g.slotPlane(0, j), 1)]);
++    }
++    // the conversation's next turn restores into the same slot: nothing unmapped or remapped
++    const unmapped = FakeVmm.unmaps;
++    try p.restore(s, 0, &snap);
++    try t.expectEqual(unmapped, FakeVmm.unmaps);
++    try t.expect(!p.isParked(0));
++    try FakeVmm.consistent(p);
++    // a cold prompt in a parked slot gives the shared pages back first, as before
++    try p.park(s, 0, p.keep);
++    try p.releaseSlot(s, 0, p.keep);
++    try FakeVmm.consistent(p);
++    for (0..p.g.slotPlanes()) |j| try t.expect(p.mapped[p.g.pageIndex(p.g.slotPlane(0, j), 0)].? != snap.pages[j]);
++    snap.deinit();
++    // a parked slot whose snapshot is dropped: the pages no snapshot holds any more go back at the next reclaim
++    try p.ensure(s, 1, 0, 2 * rows);
++    const whole = try p.snapshot(1, 2 * rows);
++    try p.park(s, 1, p.keep);
++    p.reclaimIdle(s); // due after a park, but every parked page is still a snapshot's too: all stay
++    for (0..p.g.slotPlanes()) |j| try t.expect(p.mapped[p.g.pageIndex(p.g.slotPlane(1, j), 1)] != null);
++    whole.deinit(); // the drop marks the reclaim; the engine runs it right after (dropState)
++    p.reclaimIdle(s);
++    try FakeVmm.consistent(p);
++    for (0..p.g.slotPlanes()) |j| {
++        try t.expect(p.mapped[p.g.pageIndex(p.g.slotPlane(1, j), 0)] != null); // its own first page (keep)
++        try t.expectEqual(@as(?*Page, null), p.mapped[p.g.pageIndex(p.g.slotPlane(1, j), 1)]);
++    }
++    // pages two slots share whose kept state is gone: the slot that parks gives them back even while an active slot
++    // still maps them (the active one's lease covers its own; nothing charges the parked slot's)
++    try p.ensure(s, 1, 0, 2 * rows);
++    const two = try p.snapshot(1, 2 * rows);
++    try p.restore(s, 0, &two);
++    two.deinit(); // dropped: slots 0 and 1 still map its pages
++    try p.park(s, 1, p.keep);
++    try FakeVmm.consistent(p);
++    try t.expect(!p.isParked(1)); // nothing a kept state holds: not parked
++    for (0..p.g.slotPlanes()) |j| {
++        try t.expectEqual(@as(?*Page, null), p.mapped[p.g.pageIndex(p.g.slotPlane(1, j), 1)]);
++        try t.expect(p.mapped[p.g.pageIndex(p.g.slotPlane(0, j), 1)] != null); // the active slot keeps its mapping
++    }
++    try p.releaseSlot(s, 0, 0);
++    try p.releaseSlot(s, 1, 0);
++    try FakeVmm.consistent(p);
++}
++
++test "C1: pages two parked slots share go back once no kept state holds them (both slots parked, not released)" {
++    const t = std.testing;
++    const a = std.testing.allocator;
++    var d: cuda.Driver = undefined;
++    const p = try FakeVmm.open(a, &d);
++    defer FakeVmm.close(p);
++    const s: cuda.Stream = .{ .d = &d, .handle = null };
++    const rows = p.g.rowsPerPage();
++    try p.ensure(s, 0, 0, 2 * rows);
++    const snap = try p.snapshot(0, 2 * rows); // a kept state over both pages a plane
++    try p.restore(s, 1, &snap); // a second stream resumes it in slot 1 (a retry, a fork, a shared prefix)
++    try p.park(s, 0, p.keep);
++    try p.park(s, 1, p.keep); // both streams end: both slots park, mapping the state's pages
++    snap.deinit(); // the store drops the state (eviction, flush, shed): nothing charges its pages any more
++    p.reclaim_due.store(true, .release);
++    p.reclaimIdle(s);
++    try FakeVmm.consistent(p);
++    for ([_]usize{ 0, 1 }) |slot| for (0..p.g.slotPlanes()) |j|
++        try t.expectEqual(@as(?*Page, null), p.mapped[p.g.pageIndex(p.g.slotPlane(slot, j), 1)]);
++}
++
++test "C1: a dropped state's pages leave an idle parked slot at the drop, with no request after it" {
++    const t = std.testing;
++    const a = std.testing.allocator;
++    var d: cuda.Driver = undefined;
++    const p = try FakeVmm.open(a, &d);
++    defer FakeVmm.close(p);
++    const s: cuda.Stream = .{ .d = &d, .handle = null };
++    const rows = p.g.rowsPerPage();
++    try p.ensure(s, 0, 0, 2 * rows);
++    const snap = try p.snapshot(0, 2 * rows);
++    try p.park(s, 0, p.keep);
++    p.reclaimIdle(s); // the park's own pass: the state still holds every page
++    snap.deinit(); // dropped while the engine is idle (flush): the drop itself marks the reclaim
++    p.reclaimIdle(s); // what the engine runs right after the drop
++    try FakeVmm.consistent(p);
++    for (0..p.g.slotPlanes()) |j| try t.expectEqual(@as(?*Page, null), p.mapped[p.g.pageIndex(p.g.slotPlane(0, j), 1)]);
++}
++
++test "M1: two conversations sharing a first page (a system prompt) each find the slot that holds their own tail" {
++    const t = std.testing;
++    const a = std.testing.allocator;
++    var d: cuda.Driver = undefined;
++    const p = try FakeVmm.open(a, &d);
++    defer FakeVmm.close(p);
++    const s: cuda.Stream = .{ .d = &d, .handle = null };
++    const rows = p.g.rowsPerPage();
++    try p.ensure(s, 0, 0, 2 * rows); // conversation A in slot 0: the shared first page and its own second
++    const system = try p.snapshot(0, rows); // the shared prefix's kept state
++    try p.restore(s, 1, &system); // conversation B in slot 1 resumes the shared prefix
++    try p.ensure(s, 1, rows, 2 * rows); // and writes its own second page
++    const sa = try p.snapshot(0, 2 * rows);
++    const sb = try p.snapshot(1, 2 * rows);
++    try p.park(s, 0, p.keep);
++    try p.park(s, 1, p.keep);
++    const a0 = p.overlap(0, &sa);
++    const a1 = p.overlap(1, &sa);
++    const b0 = p.overlap(0, &sb);
++    const b1 = p.overlap(1, &sb);
++    try t.expect(a0.tail and a0.pages == 2 and !a1.tail and a1.pages == 1);
++    try t.expect(b1.tail and b1.pages == 2 and !b0.tail and b0.pages == 1);
++    sb.deinit();
++    sa.deinit();
++    system.deinit();
++    p.reclaimIdle(s);
++    try FakeVmm.consistent(p);
++    try t.expect(!p.isParked(0) and !p.isParked(1));
++}
++
++test "H1: a captured state's pages are taken after the store evicts (as a cut pass's save), not before" {
++    const t = std.testing;
++    const a = std.testing.allocator;
++    var d: cuda.Driver = undefined;
++    const p = try FakeVmm.open(a, &d);
++    defer FakeVmm.close(p);
++    const s: cuda.Stream = .{ .d = &d, .handle = null };
++    const rows = p.g.rowsPerPage();
++    try p.ensure(s, 0, 0, 2 * rows);
++    const whole = p.g.slotPlanes() * p.g.page_bytes; // one page a plane
++    // the cut pass and saveState: the store evicts the ancestor first, then the new state is taken
++    {
++        const old = try p.snapshot(0, rows); // an ancestor state over the first page a plane
++        try t.expectEqual(whole, old.charged);
++        old.deinit(); // keepBorn's eviction
++        const new = try p.snapshot(0, rows); // vtable.save after it
++        defer new.deinit();
++        try t.expectEqual(whole, new.charged); // the new state pays for its pages
++        try t.expectEqual(@as(usize, 0), p.orphan_bytes); // nothing left as spare
++    }
++    // the hazard (afd5c6bc2's cutEnd): taken before the eviction, the new state is charged nothing and the evicted
++    // ancestor's pages turn into spare, so keepBorn counts them twice (held + spare + the new state's bound)
++    {
++        const old = try p.snapshot(0, rows);
++        const early = try p.snapshot(0, rows);
++        defer early.deinit();
++        try t.expectEqual(@as(usize, 0), early.charged);
++        old.deinit();
++        try t.expectEqual(whole, p.orphan_bytes);
++    }
++    try t.expectEqual(@as(usize, 0), p.orphan_bytes);
++}
++
++/// A2-1 / A2-3 kill tests: a CPU replay of the engine's page calls for agent turns (opening: a restore and its partly
++/// filled page, else a release; prompt chunks of 4,096 rows with their marks' states taken after each; decode rounds of
++/// 8 rows; the stream's end: reclaim, then park), under earlier's rule (`tail_page` off) and with it. After every step each
++/// live physical page is accounted for: the pool, a kept state (charged once, or as spare), an active slot's lease rows,
++/// or a slot's own pages, at most `keep` a plane outside its lease (and, for A2-3, at most its lease's pages in all).
++const Replay = struct {
++    p: *Pages,
++    s: cuda.Stream,
++    lease: [3]?usize = @splat(null), // an active slot's leased rows (prompt + reply + lookahead), null: idle
++    states: [24]?Snapshot = @splat(null),
++    // page calls from an opening through its prompt's last chunk: what a turn pays before its first token
++    maps: usize = 0,
++    unmaps: usize = 0,
++    creates: usize = 0,
++    syncs: usize = 0,
++    m0: usize = 0,
++    u0: usize = 0,
++    c0: u64 = 0,
++    s0: usize = 0,
++
++    const chunk_rows = 4096;
++
++    fn init(p: *Pages, s: cuda.Stream, tail: bool) Replay {
++        p.tail_page = tail;
++        p.pool_limit = p.g.slotPlanes(); // one slot's page group, as pool_cap is in production (128 planes)
++        return .{ .p = p, .s = s };
++    }
++
++    fn deinit(r: *Replay) void {
++        for (&r.states) |*st| if (st.*) |sv| {
++            sv.deinit();
++            st.* = null;
++        };
++    }
++
++    fn rpp(r: *const Replay) usize {
++        return r.p.g.rowsPerPage();
++    }
++
++    fn add(seen: []*Page, n: *usize, pg: *Page) void {
++        for (seen[0..n.*]) |x| if (x == pg) return;
++        seen[n.*] = pg;
++        n.* += 1;
++    }
++
++    fn audit(r: *Replay) !void {
++        const t = std.testing;
++        const p = r.p;
++        try FakeVmm.consistent(p);
++        var seen: [512]*Page = undefined;
++        var n_seen: usize = 0;
++        for (p.mapped) |m| if (m) |pg| add(&seen, &n_seen, pg);
++        for (r.states) |st| if (st) |sv| for (sv.pages) |pg| add(&seen, &n_seen, pg);
++        var live: usize = 0;
++        for (FakeVmm.live[1..@intCast(FakeVmm.next)], 1..) |l, h| live += @intFromBool(l and @as(u64, h) != p.zero);
++        try t.expectEqual(live, p.pooled + n_seen); // no physical page outside the pool, a slot or a kept state
++        var charged: usize = p.orphan_bytes;
++        for (r.states) |st| if (st) |sv| {
++            charged += sv.charged;
++        };
++        var held: usize = 0;
++        for (seen[0..n_seen]) |pg| held += @intFromBool(pg.snaps > 0);
++        try t.expectEqual(held * p.g.page_bytes, charged); // each kept state's page charged exactly once
++        for (0..p.g.slots) |slot| for (0..p.g.slotPlanes()) |j| {
++            const pl = p.g.slotPlane(slot, j);
++            var own: usize = 0;
++            var outside: usize = 0;
++            for (0..p.g.pagesPerPlane()) |n| {
++                const pg = p.mapped[p.g.pageIndex(pl, n)] orelse continue;
++                if (pg.snaps > 0) continue;
++                own += 1;
++                if (r.lease[slot]) |rows| if (n < p.g.pagesFor(rows)) continue;
++                outside += 1;
++            }
++            try t.expect(outside <= p.keep); // past its lease: only the slot's kept pages (the ledger's scratch)
++            try t.expect(own <= if (r.lease[slot]) |rows| p.g.pagesFor(rows) else p.keep); // A2-3's bound
++        };
++    }
++
++    fn keepState(r: *Replay, slot: usize, at: usize) !usize {
++        for (&r.states, 0..) |*st, i| if (st.* == null) {
++            st.* = try r.p.snapshot(slot, at);
++            try r.audit();
++            return i;
++        };
++        return error.Inkling2PageRange;
++    }
++
++    /// The store drops a kept state (eviction, flush, shed) on the engine's thread: dropState reclaims at once.
++    fn drop(r: *Replay, i: usize) !void {
++        r.states[i].?.deinit();
++        r.states[i] = null;
++        r.p.reclaimIdle(r.s);
++        try r.audit();
++    }
++
++    /// opening(): reclaim, then the kept state restored into `slot` (mini_snap.restore), else a prompt from its start.
++    fn open(r: *Replay, slot: usize, state: ?usize, rows: usize) !usize {
++        r.m0 = FakeVmm.mapn;
++        r.u0 = FakeVmm.unmaps;
++        r.c0 = FakeVmm.next;
++        r.s0 = FakeVmm.syncs;
++        r.p.reclaimIdle(r.s);
++        r.lease[slot] = rows;
++        if (state) |i| {
++            const sv = &r.states[i].?;
++            try r.p.restore(r.s, slot, sv);
++            const start = sv.at / r.rpp() * r.rpp();
++            if (start < sv.at) try r.p.ensure(r.s, slot, start, sv.at);
++            try r.audit();
++            return sv.at;
++        }
++        try r.p.releaseSlot(r.s, slot, r.p.keep);
++        try r.audit();
++        return 0;
++    }
++
++    /// The prompt's chunks [from, to), each mark's state kept after the chunk that holds it (mark capture).
++    fn prompt(r: *Replay, slot: usize, from: usize, to: usize, marks: []const usize, kept: []usize) !void {
++        var at = from;
++        var k: usize = 0;
++        while (at < to) {
++            const end = @min(to, (at / chunk_rows + 1) * chunk_rows);
++            try r.p.ensure(r.s, slot, at, end);
++            try r.audit();
++            for (marks) |mk| if (mk > at and mk <= end) {
++                kept[k] = try r.keepState(slot, mk);
++                k += 1;
++            };
++            at = end;
++        }
++        // the page work before the reply's first token (the prompt's chunks map as they go)
++        r.maps = FakeVmm.mapn - r.m0;
++        r.unmaps = FakeVmm.unmaps - r.u0;
++        r.creates = @intCast(FakeVmm.next - r.c0);
++        r.syncs = FakeVmm.syncs - r.s0;
++    }
++
++    fn decode(r: *Replay, slot: usize, from: usize, reply: usize) !void {
++        var pos = from;
++        while (pos < from + reply) : (pos += 4) {
++            try r.p.ensure(r.s, slot, pos, pos + 8); // a verify window of 8 rows, 4 accepted a round
++            try r.audit();
++        }
++    }
++
++    /// dropLane(): reclaim, then park (slot affinity).
++    fn finish(r: *Replay, slot: usize) !void {
++        r.p.reclaimIdle(r.s);
++        try r.p.park(r.s, slot, r.p.keep);
++        r.lease[slot] = null;
++        try r.audit();
++    }
++};
++
++const Turns = struct { maps: [4]usize = @splat(0), unmaps: [4]usize = @splat(0), creates: [4]usize = @splat(0), syncs: [4]usize = @splat(0) };
++
++/// An agent at 17K: turn 1 cold; each later turn resumes at the last turn's history mark (prompt - 1)
++/// with a ~715-row tail; the store keeps the two latest states, dropping the older (eviction).
++fn agentTurns(tail: bool, first_len: usize) !Turns {
++    const a = std.testing.allocator;
++    var d: cuda.Driver = undefined;
++    const p = try FakeVmm.openWith(a, &d, 3, 5);
++    defer FakeVmm.close(p);
++    const s: cuda.Stream = .{ .d = &d, .handle = null };
++    var r = Replay.init(p, s, tail);
++    defer r.deinit();
++    var out: Turns = .{};
++    var len = first_len;
++    var kept: [2]usize = undefined;
++    var older: [2]?usize = @splat(null);
++    var state: ?usize = null;
++    for (0..4) |turn| {
++        const at = try r.open(0, state, len + 300 + 8);
++        try r.prompt(0, at, len, &.{ len - 200, len - 1 }, &kept); // rewind (the user message's start) and history
++        out.maps[turn] = r.maps;
++        out.unmaps[turn] = r.unmaps;
++        out.creates[turn] = r.creates;
++        out.syncs[turn] = r.syncs;
++        try r.decode(0, len, 300);
++        try r.finish(0);
++        for (older) |o| if (o) |i| try r.drop(i);
++        older = .{ kept[0], kept[1] };
++        state = kept[1];
++        len += 715;
++    }
++    return out;
++}
++
++test "A2-1 replay: a returning 17K agent maps nothing before its forward with tail_page; earlier maps a page group" {
++    const t = std.testing;
++    const r8 = try agentTurns(false, 17187);
++    const a21 = try agentTurns(true, 17187);
++    std.debug.print("\nA2-1 17K agent, per turn (cold, then resumes) maps/unmaps/creates/syncs:\n", .{});
++    for (0..4) |i| std.debug.print("  turn {d}: earlier {d}/{d}/{d}/{d}  tail {d}/{d}/{d}/{d}\n", .{ i + 1, r8.maps[i], r8.unmaps[i], r8.creates[i], r8.syncs[i], a21.maps[i], a21.unmaps[i], a21.creates[i], a21.syncs[i] });
++    // the cold turn alike; every resumed turn: earlier maps a group (2 planes here, 128 in production), tail_page none
++    try t.expectEqual(r8.maps[0], a21.maps[0]);
++    for (1..4) |i| {
++        try t.expectEqual(@as(usize, 2), r8.maps[i]);
++        try t.expectEqual(@as(usize, 2), r8.unmaps[i]);
++        try t.expectEqual(@as(usize, 0), a21.maps[i]);
++        try t.expectEqual(@as(usize, 0), a21.unmaps[i]);
++        try t.expectEqual(@as(usize, 0), a21.creates[i]);
++        try t.expectEqual(@as(usize, 0), a21.syncs[i]);
++    }
++}
++
++test "A2-1 replay: resumes at ±1 around the page edges (8,192 / 16,384) map nothing with tail_page, stay accounted" {
++    const rpp: usize = 8192;
++    for ([_]usize{ rpp - 1, rpp, rpp + 1, 2 * rpp - 1, 2 * rpp, 2 * rpp + 1 }) |at| {
++        const r8 = try agentTurns(false, at + 1); // the history mark lands on `at`
++        const a21 = try agentTurns(true, at + 1);
++        std.debug.print("  resume at {d}: turn 2 earlier maps {d} unmaps {d}, tail maps {d} unmaps {d}; turn 3 earlier {d}/{d}, tail {d}/{d}\n", .{ at, r8.maps[1], r8.unmaps[1], a21.maps[1], a21.unmaps[1], r8.maps[2], r8.unmaps[2], a21.maps[2], a21.unmaps[2] });
++        for (1..4) |i| try std.testing.expect(a21.maps[i] <= r8.maps[i] and a21.unmaps[i] <= r8.unmaps[i]);
++    }
++}
++
++test "A2-1 replay: fork, eviction of a parked owner, a cold prompt in a parked slot, cancel, flush: every page accounted" {
++    const t = std.testing;
++    for ([_]bool{ false, true }) |tail| {
++        const a = std.testing.allocator;
++        var d: cuda.Driver = undefined;
++        const p = try FakeVmm.openWith(a, &d, 3, 5);
++        defer FakeVmm.close(p);
++        const s: cuda.Stream = .{ .d = &d, .handle = null };
++        var r = Replay.init(p, s, tail);
++        defer r.deinit();
++        var ka: [2]usize = undefined;
++        var kb: [2]usize = undefined;
++        // conversation A in slot 0, B in slot 1 (each 17,187 rows), both parked
++        _ = try r.open(0, null, 17187 + 308);
++        try r.prompt(0, 0, 17187, &.{ 16987, 17186 }, &ka);
++        try r.decode(0, 17187, 300);
++        try r.finish(0);
++        _ = try r.open(1, null, 17187 + 308);
++        try r.prompt(1, 0, 17187, &.{ 16987, 17186 }, &kb);
++        try r.decode(1, 17187, 300);
++        try r.finish(1);
++        // fork: A's state resumed at once in its parked slot 0 and in slot 2 (a retry beside the turn)
++        var f0: [2]usize = undefined;
++        var f2: [2]usize = undefined;
++        const at0 = try r.open(0, ka[1], 17901 + 308);
++        const at2 = try r.open(2, ka[1], 17901 + 308);
++        try r.prompt(0, at0, 17901, &.{ 17700, 17900 }, &f0);
++        try r.prompt(2, at2, 17901, &.{ 17701, 17900 }, &f2);
++        try r.decode(0, 17901, 40);
++        try r.decode(2, 17901, 40);
++        try r.finish(2);
++        try r.finish(0);
++        // eviction of a parked owner: every state of B goes while slot 1 is parked
++        try r.drop(kb[0]);
++        try r.drop(kb[1]);
++        try t.expect(!p.isParked(1));
++        // a cold, unrelated prompt into parked slot 0 (A's): its pages go back first, the prompt writes from 0
++        var kc: [2]usize = undefined;
++        _ = try r.open(0, null, 9000 + 308);
++        try r.prompt(0, 0, 9000, &.{9000}, &kc);
++        try r.finish(0);
++        // A's next turn finds its slot gone: restores into slot 1 (unparked, own first page only)
++        var g1: [2]usize = undefined;
++        const at1 = try r.open(1, f0[1], 18615 + 308);
++        try r.prompt(1, at1, 18615, &.{ 18400, 18614 }, &g1);
++        try r.decode(1, 18615, 80);
++        try r.finish(1);
++        // cancel: a resumed turn ends mid-prompt (no marks, no decode), then resumes again
++        var none: [2]usize = undefined;
++        const atc = try r.open(1, g1[1], 30000 + 308);
++        try r.prompt(1, atc, 26000, &.{}, &none);
++        try r.finish(1);
++        var h1: [2]usize = undefined;
++        const ath = try r.open(1, g1[1], 19329 + 308);
++        try r.prompt(1, ath, 19329, &.{19328}, &h1);
++        try r.finish(1);
++        // flush: every kept state dropped; each slot keeps only its own pages (at most `keep` a plane), none parked
++        for (0..r.states.len) |i| if (r.states[i] != null) try r.drop(i);
++        try t.expectEqual(@as(u64, 0), p.parked);
++        try t.expectEqual(@as(usize, 0), p.orphan_bytes);
++        var mapped: usize = 0;
++        for (p.mapped) |m| mapped += @intFromBool(m != null);
++        try t.expect(mapped <= p.g.slots * p.g.slotPlanes() * p.keep);
++        std.debug.print("  stress (tail {}): after flush {d} pages mapped, {d} pooled, {d} created, {d} given back\n", .{ tail, mapped, p.pooled, FakeVmm.next - 2, FakeVmm.released });
++    }
++}
