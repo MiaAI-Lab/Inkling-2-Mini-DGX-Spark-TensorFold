@@ -79,8 +79,18 @@ API_HOST="$HOST"; [[ "$HOST" == 0.0.0.0 || "$HOST" == "::" ]] && API_HOST=127.0.
 URL="http://$API_HOST:$PORT"
 
 running() { [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" == true ]]; }
+# TensorFold requires TENSORFOLD_API_KEY on /v1/* once set (/health stays open); pass via -K so the key never enters curl's argv.
+api_curl() {
+  if [[ -n "${TENSORFOLD_API_KEY:-}" ]]; then
+    local k=${TENSORFOLD_API_KEY//\\/\\\\}
+    k=${k//\"/\\\"}
+    curl -s -K <(printf 'header = "Authorization: Bearer %s"\n' "$k") "$@"
+  else
+    curl -s "$@"
+  fi
+}
 served_name() {
-  curl -s --max-time 5 "$URL/v1/models" 2>/dev/null |
+  api_curl --max-time 5 "$URL/v1/models" 2>/dev/null |
     python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])' 2>/dev/null
 }
 
@@ -249,7 +259,7 @@ step 5 "Smoke test: one chat completion"
 SERVED=$(served_name || echo "$SERVED_NAME")
 # the model reasons first even at its lowest effort, so the smoke test gives it room and accepts reasoning or content
 body="{\"model\": \"$SERVED\", \"max_tokens\": 256, \"temperature\": 0, \"chat_template_kwargs\": {\"reasoning_effort\": \"none\"}, \"messages\": [{\"role\": \"user\", \"content\": \"Reply with OK.\"}]}"
-if smoke=$(curl -s --max-time 180 "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "$body" |
+if smoke=$(api_curl --max-time 180 "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "$body" |
            python3 -c 'import json,sys; r = json.load(sys.stdin); m = r["choices"][0]["message"]; c = (m.get("content") or m.get("reasoning") or m.get("reasoning_content") or "").strip(); assert c; print(repr(c[:40]) + ",", r["usage"]["completion_tokens"], "tokens")' 2>/dev/null); then
   log "OK: $smoke"
 else
@@ -258,7 +268,7 @@ fi
 if [[ "$RERISKED" == 1 ]]; then
   # the Derisked kit's readiness: a real completion with text in both the reasoning and the content fields
   body="{\"model\": \"$SERVED\", \"max_tokens\": 2048, \"temperature\": 0, \"messages\": [{\"role\": \"user\", \"content\": \"What is 17 + 25? Answer in one sentence.\"}]}"
-  if ready=$(curl -s --max-time 600 "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "$body" |
+  if ready=$(api_curl --max-time 600 "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "$body" |
              python3 -c 'import json,sys; m = json.load(sys.stdin)["choices"][0]["message"]; r = (m.get("reasoning") or "").strip(); c = (m.get("content") or "").strip(); assert r and c; print(len(r), "reasoning chars,", repr(c[:60]))' 2>/dev/null); then
     log "Derisked readiness OK (reasoning and content): $ready"
   else
