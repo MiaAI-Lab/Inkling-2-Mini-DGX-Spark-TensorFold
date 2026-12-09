@@ -17,7 +17,8 @@
 # Extra arguments go to tensorfold-native serve after the defaults, so they win.
 # Settings, from the environment or ./.env (scripts/config.sh):
 #   serving  CONTEXT, PARALLEL, MAX_TOKENS, THINKING, REASONING_EFFORT, DRAFTS, DRAFTER, VISION, VISION_URLS,
-#            VISION_MAX_IMAGES, VISION_IMAGE_TOKENS, TEMPERATURE, TOP_P, TOP_K, SERVED_NAME, HOST, PORT
+#            VISION_MAX_IMAGES, VISION_IMAGE_TOKENS, TEMPERATURE, TOP_P, TOP_K, SERVED_NAME, HOST, PORT, PROMPT_CACHE_GIB
+#   WSL2     IS_WSL (detected; RTX Spark N1X defaults: GPU-memory checks, 58 GiB cap, 4 streams, 4 GiB prompt cache)
 #   files    MODEL_DIR, DRAFTER_DIR, KERNEL_CACHE, STATE_DIR
 #   image    IMAGE, TF_REPO, TF_REF, ZIG_VERSION, BASE_IMAGE, NATIVE_FP_DECODE, CONTAINER_NAME
 #   setup    PREPARE (auto | 1 | 0), FOREGROUND=1, WAIT_TIMEOUT, DRY_RUN=1, MEM_NEED_GIB, MEM_CHECK=0
@@ -59,6 +60,8 @@ if [[ "$VISION" == 1 ]]; then
 fi
 [[ "$KV_DTYPE" =~ ^(bf16|fp8)$ ]] || die "KV_DTYPE is bf16 or fp8, not $KV_DTYPE"
 [[ "$KV_DTYPE" == bf16 ]] || SERVE_ARGS+=(--kv-cache "$KV_DTYPE")
+[[ -z "$PROMPT_CACHE_GIB" ]] || { [[ "$PROMPT_CACHE_GIB" =~ ^[0-9]+$ ]] || die "PROMPT_CACHE_GIB is whole GiB, not $PROMPT_CACHE_GIB"
+  SERVE_ARGS+=(--prompt-cache-gib "$PROMPT_CACHE_GIB"); }
 USER_ARGS=("$@")
 arg_value() {
   local flag=$1 value="" i
@@ -163,11 +166,11 @@ if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then
   else die "port $PORT is already in use: $(ss -ltnp "sport = :$PORT" 2>/dev/null | tail -n +2)"; fi
 fi
 need_gib=${MEM_NEED_GIB:-$(mem_need_gib "$(arg_value --context)")}
-avail_gb=$(awk '/^MemAvailable:/ {print int($2 / 1048576)}' /proc/meminfo)   # not free(1): its row labels are translated
+avail_gb=$(mem_avail_gib)
 if (( avail_gb >= need_gib )); then
   log "Arguments OK, port $PORT free, ${avail_gb} GiB memory available (this window needs ~$need_gib at start)"
 else
-  msg="only ${avail_gb} GiB memory available; $(arg_value --parallel) windows of $(arg_value --context) tokens need ~$need_gib (MemAvailable)"
+  msg="only ${avail_gb} GiB memory available; $(arg_value --parallel) windows of $(arg_value --context) tokens need ~$need_gib ($(mem_avail_label))"
   if (( DRY )) || [[ "${MEM_CHECK:-1}" == 0 ]]; then warn "$msg"; else die "$msg (MEM_CHECK=0 starts anyway)"; fi
 fi
 
@@ -226,7 +229,7 @@ next_beat=15
 until curl -sf --max-time 5 "$URL/health" >/dev/null 2>&1; do
   running || fail "the server exited (code $(docker inspect -f '{{.State.ExitCode}}' "$CONTAINER_NAME")) before it was ready"
   (( SECONDS - start < WAIT_TIMEOUT )) || fail "not ready after ${WAIT_TIMEOUT}s; it is still running: docker logs -f $CONTAINER_NAME"
-  a=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
+  a=$(mem_avail_gib)
   if (( a < MEM_FLOOR_GIB )); then
     docker stop -t 5 "$CONTAINER_NAME" >/dev/null 2>&1 || true
     fail "only $a GiB memory left while loading (MEM_FLOOR_GIB $MEM_FLOOR_GIB): stopped"
