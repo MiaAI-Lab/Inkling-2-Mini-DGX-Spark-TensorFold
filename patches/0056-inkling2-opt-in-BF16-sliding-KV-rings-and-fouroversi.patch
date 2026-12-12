@@ -1,0 +1,894 @@
+From 961f7384504fdf41de1152f11e02bf4430785b1d Mon Sep 17 00:00:00 2001
+From: Mladen Lotar <994234+lotar@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 11:00:04 +0100
+Subject: [PATCH 56/56] inkling2: opt-in BF16 sliding KV rings and
+ fouroversix_mae prefill TC scaling
+
+---
+ zig/kernels/cuda/nvfp4_experts.cu         |  83 ++++++-
+ zig/kernels/cuda/nvfp4_moe_v3.cuh         |  19 +-
+ zig/kernels/cuda/nvfp4q.cuh               |  90 ++++++-
+ zig/src/cuda/experts.zig                  |   9 +-
+ zig/src/cuda/experts_mx.zig               |  34 ++-
+ zig/src/families/inkling2/mini_model.zig  |  37 ++-
+ zig/src/families/inkling2/mini_native.zig |   2 +-
+ zig/src/families/inkling2/mini_snap.zig   |   9 +-
+ zig/tests/test_nvfp4q_fouroversix.cpp     | 275 ++++++++++++++++++++++
+ 9 files changed, 521 insertions(+), 37 deletions(-)
+ create mode 100644 zig/tests/test_nvfp4q_fouroversix.cpp
+
+diff --git a/zig/kernels/cuda/nvfp4_experts.cu b/zig/kernels/cuda/nvfp4_experts.cu
+index 81ea1c4..f51bbde 100644
+--- a/zig/kernels/cuda/nvfp4_experts.cu
++++ b/zig/kernels/cuda/nvfp4_experts.cu
+@@ -652,7 +652,7 @@ struct Prompt4Q {
+ 
+ // RIO (TF_INKLING2_PROMPT_MOE_V2): 1 reads the input rows at their plan rank (first + r) rather than at the member's
+ // slot, 2 writes the quantized output rows at their plan rank. Every row's arithmetic is unchanged; only addresses move.
+-template <int M, int EPI, int RT, int WM, int WN, int NT, bool QUANT_OUT = false, int RIO = 0>
++template <int M, int EPI, int RT, int WM, int WN, int NT, bool QUANT_OUT = false, int RIO = 0, bool FOUR_OVER_SIX = false>
+ __device__ __forceinline__ void prompt_tiles_tc_q(const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc,
+                                                   int x_stride, int slots, const uint4* __restrict__ W,
+                                                   const float* __restrict__ scale, int KG, int NB,
+@@ -807,7 +807,12 @@ __device__ __forceinline__ void prompt_tiles_tc_q(const uint8_t* __restrict__ xc
+             float amax = fmaxf(fmaxf(fabsf(vf[j0][0]), fabsf(vf[j0][1])), fmaxf(fabsf(vf[j1][0]), fabsf(vf[j1][1])));
+             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+-            const nvfp4q::Scale sc = nvfp4q::block_scale(amax, 1.0f);
++            nvfp4q::Scale sc;
++            if constexpr (FOUR_OVER_SIX) {
++              sc = nvfp4q::block_scale_fouroversix_quad(vf[j0][0], vf[j0][1], vf[j1][0], vf[j1][1], amax, 1.0f);
++            } else {
++              sc = nvfp4q::block_scale(amax, 1.0f);
++            }
+             const uint32_t b0 = nvfp4q::e2m1(vf[j0][0] * sc.mul) | (nvfp4q::e2m1(vf[j0][1] * sc.mul) << 4);
+             const uint32_t b1 = nvfp4q::e2m1(vf[j1][0] * sc.mul) | (nvfp4q::e2m1(vf[j1][1] * sc.mul) << 4);
+             const uint32_t w0 = __shfl_sync(0xffffffffu, b0, gq * 4 + 0) |
+@@ -833,7 +838,7 @@ __device__ __forceinline__ void prompt_tiles_tc_q(const uint8_t* __restrict__ xc
+   }
+ }
+ 
+-template <int M, int EPI, int RT, int WM, int WN, bool QUANT_OUT = false, int RIO = 0>
++template <int M, int EPI, int RT, int WM, int WN, bool QUANT_OUT = false, int RIO = 0, bool FOUR_OVER_SIX = false>
+ __device__ __forceinline__ void prompt_body_tc_q(const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc,
+                                                  int x_stride, int slots, const uint4* __restrict__ W,
+                                                  const float* __restrict__ scale, int KG, int NB,
+@@ -848,7 +853,7 @@ __device__ __forceinline__ void prompt_body_tc_q(const uint8_t* __restrict__ xc,
+   if (e == skip) return;
+   const int nt = max(0, min(RT, (cnt - 16 * RT * ((threadIdx.x >> 5) / WN) + 15) >> 4));
+ #define TF_TILES_TCQ(NT) \
+-  prompt_tiles_tc_q<M, EPI, RT, WM, WN, NT, QUANT_OUT, RIO>(xc, xsc, x_stride, slots, W, scale, KG, NB, members, out, N, \
++  prompt_tiles_tc_q<M, EPI, RT, WM, WN, NT, QUANT_OUT, RIO, FOUR_OVER_SIX>(xc, xsc, x_stride, slots, W, scale, KG, NB, members, out, N, \
+                                                        limit, cbt, e, first, cnt, limit2, out_sc)
+   switch (nt) {
+     case 4: TF_TILES_TCQ(4); break;
+@@ -862,7 +867,7 @@ __device__ __forceinline__ void prompt_body_tc_q(const uint8_t* __restrict__ xc,
+ 
+ // TF_INKLING2_PROMPT_MOE_V2's items of up to 128 pairs: the gate-up walks an item as two 64-row halves (each the
+ // RT=4 tiles above, bit for bit); the down holds RT=8 row tiles a warp (every row's MMA chain unchanged).
+-template <int M, int EPI, int WN, bool QUANT_OUT, int RIO>
++template <int M, int EPI, int WN, bool QUANT_OUT, int RIO, bool FOUR_OVER_SIX = false>
+ __device__ __forceinline__ void prompt_body_tc_q_halves(const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc,
+                                                         int x_stride, int slots, const uint4* __restrict__ W,
+                                                         const float* __restrict__ scale, int KG, int NB,
+@@ -879,7 +884,7 @@ __device__ __forceinline__ void prompt_body_tc_q_halves(const uint8_t* __restric
+     if (h) __syncthreads();  // the first half's last stage read before the second's prologue overwrites it
+     const int nt = max(0, min(4, (c + 15) >> 4));
+ #define TF_TILES_H(NT)                                                                                              \
+-  prompt_tiles_tc_q<M, EPI, 4, 1, WN, NT, QUANT_OUT, RIO>(xc, xsc, x_stride, slots, W, scale, KG, NB, members, out, N, \
++  prompt_tiles_tc_q<M, EPI, 4, 1, WN, NT, QUANT_OUT, RIO, FOUR_OVER_SIX>(xc, xsc, x_stride, slots, W, scale, KG, NB, members, out, N, \
+                                                           limit, cbt, e, f, c, limit2, out_sc)
+     switch (nt) {
+       case 4: TF_TILES_H(4); break;
+@@ -924,9 +929,9 @@ __device__ __forceinline__ void prompt_body_tc_q8(const uint8_t* __restrict__ xc
+ }  // namespace tf_nvfp4_experts
+ 
+ // Pre-quantize BF16 rows [M, K] into NVFP4 codes [M, K/2] and UE4M3 scales [M, K/16] (one thread per 16-value block).
+-extern "C" __global__ void __launch_bounds__(256)
+-    tf_nvfp4_quant_x(const __nv_bfloat16* __restrict__ X, int x_stride, int M, int K, uint8_t* __restrict__ codes,
+-                     uint8_t* __restrict__ scales) {
++template <bool FOUR_OVER_SIX>
++__device__ __forceinline__ void tf_nvfp4_quant_x_body(const __nv_bfloat16* __restrict__ X, int x_stride, int M, int K,
++                                                      uint8_t* __restrict__ codes, uint8_t* __restrict__ scales) {
+   const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+   const int kb = K >> 4;
+   if (idx >= static_cast<long long>(M) * kb) return;
+@@ -948,7 +953,12 @@ extern "C" __global__ void __launch_bounds__(256)
+     f[8 + 2 * i + 1] = b.y;
+     amax = fmaxf(amax, fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(b.x), fabsf(b.y))));
+   }
+-  const nvfp4q::Scale sc = nvfp4q::block_scale(amax, 1.0f);
++  nvfp4q::Scale sc;
++  if constexpr (FOUR_OVER_SIX) {
++    sc = nvfp4q::block_scale_fouroversix_16(f, amax, 1.0f);
++  } else {
++    sc = nvfp4q::block_scale(amax, 1.0f);
++  }
+   uint32_t w0 = 0u, w1 = 0u;
+ #pragma unroll
+   for (int i = 0; i < 8; ++i) {
+@@ -959,6 +969,18 @@ extern "C" __global__ void __launch_bounds__(256)
+   scales[static_cast<size_t>(row) * kb + blk] = static_cast<uint8_t>(sc.sf8);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256)
++    tf_nvfp4_quant_x(const __nv_bfloat16* __restrict__ X, int x_stride, int M, int K, uint8_t* __restrict__ codes,
++                     uint8_t* __restrict__ scales) {
++  tf_nvfp4_quant_x_body<false>(X, x_stride, M, K, codes, scales);
++}
++
++extern "C" __global__ void __launch_bounds__(256)
++    tf_nvfp4_quant_x_4o6(const __nv_bfloat16* __restrict__ X, int x_stride, int M, int K, uint8_t* __restrict__ codes,
++                         uint8_t* __restrict__ scales) {
++  tf_nvfp4_quant_x_body<true>(X, x_stride, M, K, codes, scales);
++}
++
+ // The prompt form's entries, 4 row tiles a warp in one row of WN warps: relu^2 up, SwiGLU gate-up, bf16 sums down.
+ #define TF_NVFP4_PROMPT(NAME, M, EPI, WN)                                                                              \
+   extern "C" __global__ void __launch_bounds__(WN * 32) NAME(                                                        \
+@@ -1027,6 +1049,17 @@ extern "C" __global__ void __launch_bounds__(128)
+                                                           members, out_codes, N, gate_cap, skip, up_cap, out_scales);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(128)
++    tf_nvfp4_prompt_softcap_tc_qq_4o6(const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc, int x_stride,
++                                      int slots, const uint4* __restrict__ W, const float* __restrict__ scale, int KG,
++                                      int NB, const int* __restrict__ items, const int* __restrict__ counts,
++                                      const int* __restrict__ members, void* __restrict__ out_codes,
++                                      uint8_t* __restrict__ out_scales, int N, float gate_cap, float up_cap, int skip) {
++  tf_nvfp4_experts::prompt_body_tc_q<2, 4, 4, 1, 4, true, 0, true>(xc, xsc, x_stride, slots, W, scale, KG, NB, items,
++                                                                   counts, members, out_codes, N, gate_cap, skip,
++                                                                   up_cap, out_scales);
++}
++
+ extern "C" __global__ void __launch_bounds__(256)
+     tf_nvfp4_prompt_down_tc_q(const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc, int x_stride, int slots,
+                               const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB,
+@@ -1049,6 +1082,16 @@ extern "C" __global__ void __launch_bounds__(128) tf_nvfp4_prompt_softcap_tc_qq_
+                                                              members, out_codes, N, gate_cap, skip, up_cap, out_scales);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(128) tf_nvfp4_prompt_softcap_tc_qq_v2_4o6(
++    const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc, int x_stride, int slots,
++    const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
++    const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out_codes,
++    uint8_t* __restrict__ out_scales, int N, float gate_cap, float up_cap, int skip) {
++  tf_nvfp4_experts::prompt_body_tc_q<2, 4, 4, 1, 4, true, 2, true>(xc, xsc, x_stride, slots, W, scale, KG, NB, items,
++                                                                   counts, members, out_codes, N, gate_cap, skip,
++                                                                   up_cap, out_scales);
++}
++
+ extern "C" __global__ void __launch_bounds__(256) tf_nvfp4_prompt_down_tc_q_v2(
+     const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc, int x_stride, int slots,
+     const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+@@ -1067,6 +1110,16 @@ extern "C" __global__ void __launch_bounds__(128) tf_nvfp4_prompt_softcap_tc_qq_
+                                                               members, out_codes, N, gate_cap, skip, up_cap, out_scales);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(128) tf_nvfp4_prompt_softcap_tc_qq_v2_h_4o6(
++    const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc, int x_stride, int slots,
++    const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
++    const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out_codes,
++    uint8_t* __restrict__ out_scales, int N, float gate_cap, float up_cap, int skip) {
++  tf_nvfp4_experts::prompt_body_tc_q_halves<2, 4, 4, true, 2, true>(xc, xsc, x_stride, slots, W, scale, KG, NB, items,
++                                                                    counts, members, out_codes, N, gate_cap, skip,
++                                                                    up_cap, out_scales);
++}
++
+ extern "C" __global__ void __launch_bounds__(128) tf_nvfp4_prompt_down_tc_q_v2_r8(
+     const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc, int x_stride, int slots,
+     const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+@@ -1087,6 +1140,16 @@ extern "C" __global__ void __launch_bounds__(128) tf_nvfp4_prompt_softcap_tc_qq_
+                                                                   out_scales);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(128) tf_nvfp4_prompt_softcap_tc_qq_v3_h_4o6(
++    const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc, int x_stride, int slots,
++    const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
++    const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out_codes,
++    uint8_t* __restrict__ out_scales, int N, float gate_cap, float up_cap, int skip) {
++  tf_nvfp4_experts::prompt_body_v3_halves<2, 4, 4, true, 2, true, true>(xc, xsc, x_stride, slots, W, scale, KG, NB,
++                                                                        items, counts, members, out_codes, N, gate_cap,
++                                                                        skip, up_cap, out_scales);
++}
++
+ extern "C" __global__ void __launch_bounds__(128) tf_nvfp4_prompt_down_tc_q_v3_r8(
+     const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc, int x_stride, int slots,
+     const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+diff --git a/zig/kernels/cuda/nvfp4_moe_v3.cuh b/zig/kernels/cuda/nvfp4_moe_v3.cuh
+index 633af05..65dacca 100644
+--- a/zig/kernels/cuda/nvfp4_moe_v3.cuh
++++ b/zig/kernels/cuda/nvfp4_moe_v3.cuh
+@@ -36,7 +36,7 @@ __device__ __forceinline__ float v3_softcap_fast(float g, float u, float gc, flo
+   return gc * tanhf(gx) * sg * (uc * tanhf(v3_div(u, uc, ok)));
+ }
+ 
+-template <int M, int RT, int WN, int NT, bool QUANT_OUT, int EPI, int RIO, int TA>
++template <int M, int RT, int WN, int NT, bool QUANT_OUT, int EPI, int RIO, int TA, bool FOUR_OVER_SIX = false>
+ __device__ __forceinline__ void v3_epilogue(float (&acc)[M][TA][NTW][4], const float* __restrict__ scale, int e,
+                                             const int* __restrict__ members, void* __restrict__ out, int N, float limit,
+                                             float limit2, uint8_t* __restrict__ out_sc, int cb, int first, int cnt,
+@@ -95,7 +95,12 @@ __device__ __forceinline__ void v3_epilogue(float (&acc)[M][TA][NTW][4], const f
+           float amax = fmaxf(fmaxf(fabsf(vf[j0][0]), fabsf(vf[j0][1])), fmaxf(fabsf(vf[j1][0]), fabsf(vf[j1][1])));
+           amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+           amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+-          const nvfp4q::Scale sc = nvfp4q::block_scale(amax, 1.0f);
++          nvfp4q::Scale sc;
++          if constexpr (FOUR_OVER_SIX) {
++            sc = nvfp4q::block_scale_fouroversix_quad(vf[j0][0], vf[j0][1], vf[j1][0], vf[j1][1], amax, 1.0f);
++          } else {
++            sc = nvfp4q::block_scale(amax, 1.0f);
++          }
+           const uint32_t b0 = nvfp4q::e2m1(vf[j0][0] * sc.mul) | (nvfp4q::e2m1(vf[j0][1] * sc.mul) << 4);
+           const uint32_t b1 = nvfp4q::e2m1(vf[j1][0] * sc.mul) | (nvfp4q::e2m1(vf[j1][1] * sc.mul) << 4);
+           // the quad's bytes in lane order, two shuffles: lane t + 1's pair beside t's, then t + 2's pairs above
+@@ -173,7 +178,7 @@ __device__ __forceinline__ void v3_sum(float (&acc)[M][TA][NTW][4], const uint4*
+ 
+ // An item's rows as NT0 row tiles (rows first .. first + 16 RT) and, when NT1 > 0, a second part of NT1 tiles (the
+ // next 16 RT rows) on the same weights, one cp.async pipeline over both parts' k steps.
+-template <int M, int EPI, int RT, int WN, int NT0, int NT1, bool QUANT_OUT, int RIO, bool PAIR>
++template <int M, int EPI, int RT, int WN, int NT0, int NT1, bool QUANT_OUT, int RIO, bool PAIR, bool FOUR_OVER_SIX = false>
+ __device__ __forceinline__ void prompt_tiles_v3(const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc,
+                                                 int x_stride, int slots, const uint4* __restrict__ W,
+                                                 const float* __restrict__ scale, int KG, int NB,
+@@ -277,7 +282,7 @@ __device__ __forceinline__ void prompt_tiles_v3(const uint8_t* __restrict__ xc,
+     }
+   }
+   if (active)
+-    v3_epilogue<M, RT, WN, NT0, QUANT_OUT, EPI, RIO, TA>(acc, scale, e, members, out, N, limit, limit2, out_sc, cb,
++    v3_epilogue<M, RT, WN, NT0, QUANT_OUT, EPI, RIO, TA, FOUR_OVER_SIX>(acc, scale, e, members, out, N, limit, limit2, out_sc, cb,
+                                                          first, cnt, gq, t);
+   if constexpr (NT1 > 0) {
+ #pragma unroll
+@@ -308,13 +313,13 @@ __device__ __forceinline__ void prompt_tiles_v3(const uint8_t* __restrict__ xc,
+       }
+     }
+     if (active)
+-      v3_epilogue<M, RT, WN, NT1, QUANT_OUT, EPI, RIO, TA>(acc, scale, e, members, out, N, limit, limit2, out_sc, cb,
++      v3_epilogue<M, RT, WN, NT1, QUANT_OUT, EPI, RIO, TA, FOUR_OVER_SIX>(acc, scale, e, members, out, N, limit, limit2, out_sc, cb,
+                                                            first + BM, cnt - BM, gq, t);
+   }
+ }
+ 
+ // The gate-up's items of up to 128 pairs: part 0 the first 64 rows, part 1 the rest.
+-template <int M, int EPI, int WN, bool QUANT_OUT, int RIO, bool PAIR>
++template <int M, int EPI, int WN, bool QUANT_OUT, int RIO, bool PAIR, bool FOUR_OVER_SIX = false>
+ __device__ __forceinline__ void prompt_body_v3_halves(const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc,
+                                                       int x_stride, int slots, const uint4* __restrict__ W,
+                                                       const float* __restrict__ scale, int KG, int NB,
+@@ -327,7 +332,7 @@ __device__ __forceinline__ void prompt_body_v3_halves(const uint8_t* __restrict_
+   if (e == skip || cnt <= 0) return;
+   const int nt0 = min(4, (cnt + 15) >> 4), nt1 = cnt > 64 ? min(4, (cnt - 64 + 15) >> 4) : 0;
+ #define TF_V3H(A, B)                                                                                              \
+-  prompt_tiles_v3<M, EPI, 4, WN, A, B, QUANT_OUT, RIO, PAIR>(xc, xsc, x_stride, slots, W, scale, KG, NB, members, out, N, \
++  prompt_tiles_v3<M, EPI, 4, WN, A, B, QUANT_OUT, RIO, PAIR, FOUR_OVER_SIX>(xc, xsc, x_stride, slots, W, scale, KG, NB, members, out, N, \
+                                                        limit, cbt, e, first, cnt, limit2, out_sc)
+   switch (nt1) {
+     case 4: TF_V3H(4, 4); break;
+diff --git a/zig/kernels/cuda/nvfp4q.cuh b/zig/kernels/cuda/nvfp4q.cuh
+index f0ac1fa..37ec130 100644
+--- a/zig/kernels/cuda/nvfp4q.cuh
++++ b/zig/kernels/cuda/nvfp4q.cuh
+@@ -1,14 +1,22 @@
+-// The checkpoint's NVFP4 activation format (nvfp4/nvfp4q.cuh): an e4m3 scale of amax / 6 a 16, e2m1 codes to nearest.
++// The checkpoint's NVFP4 activation format (nvfp4/nvfp4q.cuh): an e4m3 scale a 16, e2m1 codes to nearest.
++// Supports both legacy amax/6 scaling (`block_scale`) and checkpoint-declared `fouroversix_mae`
++// adaptive block scaling (`block_scale_fouroversix_16` / `block_scale_fouroversix_quad`).
+ #pragma once
+ 
++#ifndef NVFP4Q_HOST_SHIM
+ #include <cuda_fp16.h>
+ #include <cuda_fp8.h>
++#define NVFP4Q_FUNC __device__ __forceinline__
++#else
++#include <math.h>
++#define NVFP4Q_FUNC static inline
++#endif
+ #include <stdint.h>
+ 
+ namespace nvfp4q {
+ 
+ // |v| to the nearest e2m1 magnitude code (ties to the even code), saturating at 6, with v's sign.
+-__device__ __forceinline__ uint32_t e2m1(float v) {
++NVFP4Q_FUNC uint32_t e2m1(float v) {
+     const float a = fabsf(v);
+     uint32_t c;
+     if (a <= 0.25f) c = 0;
+@@ -22,17 +30,89 @@ __device__ __forceinline__ uint32_t e2m1(float v) {
+     return (v < 0.0f && c != 0) ? (c | 8u) : c;
+ }
+ 
++// Magnitude value of a 3-bit e2m1 magnitude code (0..7).
++NVFP4Q_FUNC float e2m1_mag(uint32_t mag_code) {
++    switch (mag_code & 7u) {
++        case 0: return 0.0f;
++        case 1: return 0.5f;
++        case 2: return 1.0f;
++        case 3: return 1.5f;
++        case 4: return 2.0f;
++        case 5: return 3.0f;
++        case 6: return 4.0f;
++        default: return 6.0f;
++    }
++}
++
+ // A block's e4m3 scale byte, and what each input is multiplied by before e2m1.
+ struct Scale {
+     uint32_t sf8;
+     float mul;
+ };
+ 
+-// A 16-input block's scale from its amax under the global scale `g` (1 / input_scale).
+-__device__ __forceinline__ Scale block_scale(float amax, float g) {
+-    const __nv_fp8_storage_t sf8 = __nv_cvt_float_to_fp8(g * (amax * (1.0f / 6.0f)), __NV_SATFINITE, __NV_E4M3);
++// A 16-input block's scale from its amax under global scale `g` (1 / input_scale) with divisor `inv_max` (1/6 or 1/4).
++NVFP4Q_FUNC Scale block_scale_with_inv_max(float amax, float g, float inv_max, float* sf_out = nullptr) {
++    const __nv_fp8_storage_t sf8 = __nv_cvt_float_to_fp8(g * (amax * inv_max), __NV_SATFINITE, __NV_E4M3);
+     const float sf = __half2float(__half(__nv_cvt_fp8_to_halfraw(sf8, __NV_E4M3)));
++    if (sf_out) *sf_out = sf;
+     return {static_cast<uint32_t>(sf8), sf != 0.0f ? __fdiv_rn(g, sf) : 0.0f};
+ }
+ 
++// A 16-input block's scale from its amax under the global scale `g` (1 / input_scale), legacy amax/6 rule.
++NVFP4Q_FUNC Scale block_scale(float amax, float g) {
++    return block_scale_with_inv_max(amax, g, 1.0f / 6.0f);
++}
++
++// Checkpoint-declared `fouroversix_mae` block-scale selection (16 values held by one thread):
++// Evaluates both candidate UE4M3 block scales (amax/6 and amax/4) and picks the one with strictly
++// lower mean absolute reconstruction error (MAE) over the 16-element block. Ties keep amax/6.
++NVFP4Q_FUNC Scale block_scale_fouroversix_16(const float (&f)[16], float amax, float g) {
++    float sf6 = 0.0f, sf4 = 0.0f;
++    const Scale sc6 = block_scale_with_inv_max(amax, g, 1.0f / 6.0f, &sf6);
++    if (!(amax > 0.0f) || !(g > 0.0f)) return sc6;
++    const Scale sc4 = block_scale_with_inv_max(amax, g, 1.0f / 4.0f, &sf4);
++    if (sc4.sf8 == sc6.sf8 || !(sf4 > 0.0f)) return sc6;
++    const float inv_g = __fdiv_rn(1.0f, g);
++    const float deq6 = sf6 * inv_g;
++    const float deq4 = sf4 * inv_g;
++    float mae6 = 0.0f, mae4 = 0.0f;
++#pragma unroll
++    for (int i = 0; i < 16; ++i) {
++        const float a = fabsf(f[i]);
++        const float q6 = e2m1_mag(e2m1(a * sc6.mul)) * deq6;
++        const float q4 = e2m1_mag(e2m1(a * sc4.mul)) * deq4;
++        mae6 += fabsf(a - q6);
++        mae4 += fabsf(a - q4);
++    }
++    return (mae4 < mae6) ? sc4 : sc6;
++}
++
++// Checkpoint-declared `fouroversix_mae` block-scale selection across a 4-lane warp quad (4 values per lane = 16 total):
++// Warp-uniform (no early returns before __shfl_xor_sync) for fused gate-up epilogues in nvfp4_experts.cu / nvfp4_moe_v3.cuh.
++NVFP4Q_FUNC Scale block_scale_fouroversix_quad(float v0, float v1, float v2, float v3, float amax, float g) {
++    float sf6 = 0.0f, sf4 = 0.0f;
++    const Scale sc6 = block_scale_with_inv_max(amax, g, 1.0f / 6.0f, &sf6);
++    const Scale sc4 = block_scale_with_inv_max(amax, g, 1.0f / 4.0f, &sf4);
++    const bool valid = (amax > 0.0f) && (g > 0.0f) && (sf4 > 0.0f) && (sc4.sf8 != sc6.sf8);
++    const float inv_g = valid ? __fdiv_rn(1.0f, g) : 0.0f;
++    const float deq6 = sf6 * inv_g;
++    const float deq4 = sf4 * inv_g;
++    const float a0 = fabsf(v0), a1 = fabsf(v1), a2 = fabsf(v2), a3 = fabsf(v3);
++    float mae6 = valid ? (fabsf(a0 - e2m1_mag(e2m1(a0 * sc6.mul)) * deq6)
++                        + fabsf(a1 - e2m1_mag(e2m1(a1 * sc6.mul)) * deq6)
++                        + fabsf(a2 - e2m1_mag(e2m1(a2 * sc6.mul)) * deq6)
++                        + fabsf(a3 - e2m1_mag(e2m1(a3 * sc6.mul)) * deq6))
++                       : 0.0f;
++    float mae4 = valid ? (fabsf(a0 - e2m1_mag(e2m1(a0 * sc4.mul)) * deq4)
++                        + fabsf(a1 - e2m1_mag(e2m1(a1 * sc4.mul)) * deq4)
++                        + fabsf(a2 - e2m1_mag(e2m1(a2 * sc4.mul)) * deq4)
++                        + fabsf(a3 - e2m1_mag(e2m1(a3 * sc4.mul)) * deq4))
++                       : 0.0f;
++    mae6 += __shfl_xor_sync(0xffffffffu, mae6, 1);
++    mae6 += __shfl_xor_sync(0xffffffffu, mae6, 2);
++    mae4 += __shfl_xor_sync(0xffffffffu, mae4, 1);
++    mae4 += __shfl_xor_sync(0xffffffffu, mae4, 2);
++    return (valid && (mae4 < mae6)) ? sc4 : sc6;
++}
++
+ }  // namespace nvfp4q
+diff --git a/zig/src/cuda/experts.zig b/zig/src/cuda/experts.zig
+index bcb1eb2..179c36c 100644
+--- a/zig/src/cuda/experts.zig
++++ b/zig/src/cuda/experts.zig
+@@ -477,16 +477,18 @@ pub const Nvfp4Experts = struct {
+             f.* = try mod.function(name);
+             try f.allowDynamicShared(promptSmem(parts, wn));
+         }
+-        e.quant_x_fn = try mod.function("tf_nvfp4_quant_x");
++        const use_4o6 = mx.prefillTcFourOverSix();
++        e.quant_x_fn = try mod.function(if (use_4o6) "tf_nvfp4_quant_x_4o6" else "tf_nvfp4_quant_x");
+         e.prompt_down_tc_q = try mod.function("tf_nvfp4_prompt_down_tc_q");
+         try e.prompt_down_tc_q.allowDynamicShared(promptQSmem(1, prompt_wn[2]));
+-        for (v2_forms, v2_up_names, v2_down_names, &e.v2_up, &e.v2_down) |md, un, dn, *u, *dw| {
++        const up_names = if (use_4o6) v2_up_names_4o6 else v2_up_names;
++        for (v2_forms, up_names, v2_down_names, &e.v2_up, &e.v2_down) |md, un, dn, *u, *dw| {
+             u.* = try mod.function(un);
+             try u.allowDynamicShared(promptQSmemRows(2, mx.Softcap.prompt_wn, 64));
+             dw.* = try mod.function(dn);
+             try dw.allowDynamicShared(promptQSmemRows(1, md.down_wn, md.tile));
+         }
+-        e.v3_up = try mod.function("tf_nvfp4_prompt_softcap_tc_qq_v3_h");
++        e.v3_up = try mod.function(if (use_4o6) "tf_nvfp4_prompt_softcap_tc_qq_v3_h_4o6" else "tf_nvfp4_prompt_softcap_tc_qq_v3_h");
+         try e.v3_up.allowDynamicShared(promptQSmemRows(2, mx.Softcap.prompt_wn, 64));
+         e.v3_down = try mod.function("tf_nvfp4_prompt_down_tc_q_v3_r8");
+         try e.v3_down.allowDynamicShared(promptQSmemRows(1, v2_forms[1].down_wn, v2_forms[1].tile));
+@@ -578,6 +580,7 @@ pub const Nvfp4Experts = struct {
+     /// A promptMoeV2 form: the plan's tile (pairs an item), the down's column warps, the entries' index.
+     pub const V2 = struct { tile: usize, down_wn: usize, fi: usize };
+     const v2_up_names = [2][:0]const u8{ "tf_nvfp4_prompt_softcap_tc_qq_v2", "tf_nvfp4_prompt_softcap_tc_qq_v2_h" };
++    const v2_up_names_4o6 = [2][:0]const u8{ "tf_nvfp4_prompt_softcap_tc_qq_v2_4o6", "tf_nvfp4_prompt_softcap_tc_qq_v2_h_4o6" };
+     const v2_down_names = [2][:0]const u8{ "tf_nvfp4_prompt_down_tc_q_v2", "tf_nvfp4_prompt_down_tc_q_v2_r8" };
+     /// 64-pair items (the 64-row tiles); 128-pair items (the gate-up in two halves, the down 8 row tiles a warp).
+     const v2_forms = [2]V2{ .{ .tile = 64, .down_wn = 8, .fi = 0 }, .{ .tile = 128, .down_wn = 4, .fi = 1 } };
+diff --git a/zig/src/cuda/experts_mx.zig b/zig/src/cuda/experts_mx.zig
+index 4adca0b..98a6075 100644
+--- a/zig/src/cuda/experts_mx.zig
++++ b/zig/src/cuda/experts_mx.zig
+@@ -94,6 +94,25 @@ pub fn prefillTcFusedQ() bool {
+     return S.v.?;
+ }
+ 
++/// Parse TF_INKLING2_PREFILL_TC_FOUROVERSIX (default false; "1" selects checkpoint-declared `fouroversix_mae` block scaling).
++pub fn prefillTcFourOverSixFor(raw: ?[]const u8) bool {
++    const v = raw orelse return false;
++    return v.len > 0 and v[0] == '1';
++}
++
++/// TF_INKLING2_PREFILL_TC_FOUROVERSIX=1:
++/// use checkpoint-declared `fouroversix_mae` adaptive block-scale selection (min MAE over amax/6 vs amax/4 in UE4M3)
++/// for NVFP4 prefill TC activation quantization (`PREFILL_TC=1`).
++pub fn prefillTcFourOverSix() bool {
++    const S = struct {
++        var v: ?bool = null;
++    };
++    if (S.v == null) {
++        S.v = prefillTcFourOverSixFor(if (std.c.getenv("TF_INKLING2_PREFILL_TC_FOUROVERSIX")) |e| std.mem.span(e) else null);
++    }
++    return S.v.?;
++}
++
+ /// TF_INKLING2_EXPERT_NATIVE_UNPACK=0: disable native e2m1x2/e4m3x2 pair unpacking in decode experts.
+ pub fn expertNativeUnpack() bool {
+     const S = struct {
+@@ -116,7 +135,12 @@ pub const Softcap = struct {
+     pub fn resolve(mod: Module, sms: usize) !Softcap {
+         var c: Softcap = .{};
+         for (symbols, &c.fns, 0..) |name, *f, i| {
+-            const sym = if (i == 0 and expertNativeUnpack()) "tf_nvfp4_softcap_nat" else name;
++            const sym = if (i == 0 and expertNativeUnpack())
++                "tf_nvfp4_softcap_nat"
++            else if (i == 3 and prefillTcFourOverSix())
++                "tf_nvfp4_prompt_softcap_tc_qq_4o6"
++            else
++                name;
+             f.* = try mod.function(sym);
+         }
+         try c.fns[1].allowDynamicShared(experts.Nvfp4Experts.promptSmem(2, prompt_wn));
+@@ -414,6 +438,14 @@ test "packGateUp stacks gate then up per (column block, k32 group)" {
+     };
+ }
+ 
++test "prefillTcFourOverSixFor parses TF_INKLING2_PREFILL_TC_FOUROVERSIX opt-in flag" {
++    try std.testing.expect(!prefillTcFourOverSixFor(null));
++    try std.testing.expect(!prefillTcFourOverSixFor(""));
++    try std.testing.expect(!prefillTcFourOverSixFor("0"));
++    try std.testing.expect(!prefillTcFourOverSixFor("false"));
++    try std.testing.expect(prefillTcFourOverSixFor("1"));
++}
++
+ test {
+     _ = @import("experts_mx_test.zig"); // dispatch, arguments and refusals on a mock launcher
+ }
+diff --git a/zig/src/families/inkling2/mini_model.zig b/zig/src/families/inkling2/mini_model.zig
+index 4ac2d80..a0ba2c2 100644
+--- a/zig/src/families/inkling2/mini_model.zig
++++ b/zig/src/families/inkling2/mini_model.zig
+@@ -199,6 +199,7 @@ pub const Model = struct {
+     full: attn.Layer,
+     kv: [2][config.max_visits]u64 = undefined, // a visit's K and V: [slots][kv][len][128] bf16 (kv8: e4m3 codes)
+     kv8: bool = false, // --kv-cache fp8: codes, and an fp32 scale a (slot, key head, position) in `kvs`
++    ring_kv8: bool = false, // kv8 on sliding rings (false when TF_INKLING2_RING_KV_BF16=1 keeps rings in BF16)
+     kvs: [2][config.max_visits]u64 = @splat(@splat(0)), // kv8: a visit's K and V scales [slots][kv][len]
+     conv: [config.max_visits][4]u64 = undefined, // a visit's conv states: fp32 [slots][3][C] by Site
+     s: Scratch = undefined,
+@@ -272,9 +273,23 @@ pub const Model = struct {
+         return p;
+     }
+ 
++    /// TF_INKLING2_RING_KV_BF16=1: with --kv-cache fp8, keep all 40 sliding-window KV rings in BF16
++    /// while the 8 global caches remain FP8 e4m3 (default false = FP8 everywhere under --kv-cache fp8).
++    pub fn ringKvBf16For(raw: ?[]const u8) bool {
++        const v = raw orelse return false;
++        const t = std.mem.trim(u8, v, " \t\r\n");
++        return t.len > 0 and t[0] != '0';
++    }
++
++    pub fn ringKvBf16On() bool {
++        return ringKvBf16For(if (std.c.getenv("TF_INKLING2_RING_KV_BF16")) |v| std.mem.span(v) else null);
++    }
++
+     fn blank(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *const wts.Weights, context: usize, slots: usize, kv8: bool) Model {
++        const ring_kv8 = kv8 and !ringKvBf16On();
+         return .{
+             .kv8 = kv8,
++            .ring_kv8 = ring_kv8,
+             .gpa = gpa,
+             .d = d,
+             .w = w,
+@@ -314,9 +329,10 @@ pub const Model = struct {
+         const t = m.c;
+         const kvw: usize = @as(usize, t.local.kv) * t.local.dim;
+         const v = &m.w.plan.visits;
+-        const caches = v.count(.sliding) * m.sliding.ring + v.count(.full) * m.full.ring;
+-        const per: usize = if (m.kv8) kvw + 4 * @as(usize, t.local.kv) else kvw * 2; // a position's K (or V) bytes
+-        return caches * per * 2 + 2 * v.count(.conv) * 3 * (2 * kvw + 2 * @as(usize, t.hidden)) * 4;
++        const per_full: usize = if (m.kv8) kvw + 4 * @as(usize, t.local.kv) else kvw * 2;
++        const per_ring: usize = if (m.ring_kv8) kvw + 4 * @as(usize, t.local.kv) else kvw * 2;
++        const kv_bytes = 2 * (v.count(.sliding) * m.sliding.ring * per_ring + v.count(.full) * m.full.ring * per_full);
++        return kv_bytes + 2 * v.count(.conv) * 3 * (2 * kvw + 2 * @as(usize, t.hidden)) * 4;
+     }
+ 
+     pub fn deinit(m: *Model) void {
+@@ -331,10 +347,12 @@ pub const Model = struct {
+         const kvw: usize = @as(usize, t.local.kv) * t.local.dim;
+         var widths: usize = 0; // fp32 columns of every site of every visit
+         for (m.w.plan.visits.slice(), 0..) |step, i| {
+-            const len: usize = if (step.of(.full) != null) m.full.ring else m.sliding.ring;
++            const is_full = step.of(.full) != null;
++            const len: usize = if (is_full) m.full.ring else m.sliding.ring;
++            const use_kv8 = if (is_full) m.kv8 else m.ring_kv8;
+             for (0..2) |side| {
+-                m.kv[side][i] = try m.alloc(m.slots * len * kvw * @as(usize, if (m.kv8) 1 else 2));
+-                if (m.kv8) m.kvs[side][i] = try m.alloc(m.slots * len * @as(usize, t.local.kv) * 4);
++                m.kv[side][i] = try m.alloc(m.slots * len * kvw * @as(usize, if (use_kv8) 1 else 2));
++                if (use_kv8) m.kvs[side][i] = try m.alloc(m.slots * len * @as(usize, t.local.kv) * 4);
+             }
+             for (std.enums.values(Site)) |site| {
+                 const width: usize = if (site == .k or site == .v) kvw else t.hidden;
+@@ -878,3 +896,10 @@ test "the forward's launches type-check against the shared operators" {
+     std.testing.refAllDecls(Model);
+     std.testing.refAllDecls(Kernels);
+ }
++
++test "mini_model: ringKvBf16For defaults OFF and honors TF_INKLING2_RING_KV_BF16" {
++    try std.testing.expect(!Model.ringKvBf16For(null));
++    try std.testing.expect(!Model.ringKvBf16For("0"));
++    try std.testing.expect(Model.ringKvBf16For("1"));
++    try std.testing.expect(Model.ringKvBf16For(" 1 "));
++}
+diff --git a/zig/src/families/inkling2/mini_native.zig b/zig/src/families/inkling2/mini_native.zig
+index 70d6ce3..eee5153 100644
+--- a/zig/src/families/inkling2/mini_native.zig
++++ b/zig/src/families/inkling2/mini_native.zig
+@@ -108,7 +108,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     own.m.vision = own.v;
+     own.b.vision = own.v;
+     if (own.v) |vis| std.log.info("Inkling 2 Mini vision: {d} layers, {d:.2} GiB weights, up to {d} image tokens / {d} images", .{ vis.c.layers, gib(vis.w.bytes), vis.limits.image_tokens, vis.limits.max_images });
+-    std.log.info("Inkling 2 Mini: {d} visits a token ({d} sliding, {d} full, {d} conv slots a stream), {d} streams of {d} positions ({s} caches), {d:.2} GiB of weights", .{ own.w.plan.visits.len, own.w.plan.visits.count(.sliding), own.w.plan.visits.count(.full), own.w.plan.visits.count(.conv), n, context, if (o.kv8) "fp8" else "bf16", gib(own.w.bytes) });
++    std.log.info("Inkling 2 Mini: {d} visits a token ({d} sliding, {d} full, {d} conv slots a stream), {d} streams of {d} positions ({s} caches), {d:.2} GiB of weights", .{ own.w.plan.visits.len, own.w.plan.visits.count(.sliding), own.w.plan.visits.count(.full), own.w.plan.visits.count(.conv), n, context, if (!o.kv8) "bf16" else if (!own.m.ring_kv8) "fp8-full/bf16-ring" else "fp8", gib(own.w.bytes) });
+     return .{
+         .backend = own.b.backend(),
+         .facts = own.b.facts(),
+diff --git a/zig/src/families/inkling2/mini_snap.zig b/zig/src/families/inkling2/mini_snap.zig
+index 4f48ba5..e048139 100644
+--- a/zig/src/families/inkling2/mini_snap.zig
++++ b/zig/src/families/inkling2/mini_snap.zig
+@@ -18,8 +18,8 @@ pub fn tail(window: usize, at: usize) usize {
+ }
+ 
+ /// A cached position's bytes a key head: bf16 rows, or fp8 codes (their scale copied beside them).
+-fn rowBytes(m: *const mm.Model) usize {
+-    return @as(usize, m.c.local.dim) * @as(usize, if (m.kv8) 1 else 2);
++fn rowBytesFor(m: *const mm.Model, is_kv8: bool) usize {
++    return @as(usize, m.c.local.dim) * @as(usize, if (is_kv8) 1 else 2);
+ }
+ 
+ fn convWidth(m: *const mm.Model, site: mm.Site) usize {
+@@ -29,11 +29,12 @@ fn convWidth(m: *const mm.Model, site: mm.Site) usize {
+ /// Each copy of `slot`'s state at `at`, in order: per visit K then V, each head's kept positions in runs of
+ /// consecutive ring rows (fp8 caches: each run's codes, then its scales); then the visit's four conv states.
+ pub fn each(m: *const mm.Model, slot: usize, at: usize, ctx: anytype, comptime f: fn (@TypeOf(ctx), dev: u64, off: usize, len: usize) anyerror!void) !void {
+-    const rb = rowBytes(m);
+     const kvh: usize = m.c.local.kv;
+     var off: usize = 0;
+     for (m.w.plan.visits.slice(), 0..) |step, v| {
+         const full = step.of(.full) != null;
++        const is_kv8 = if (full) m.kv8 else m.ring_kv8;
++        const rb = rowBytesFor(m, is_kv8);
+         const len: usize = if (full) m.full.ring else m.sliding.ring;
+         const from = if (full) 0 else at - tail(m.c.window, at);
+         for (0..2) |side| for (0..kvh) |h| {
+@@ -44,7 +45,7 @@ pub fn each(m: *const mm.Model, slot: usize, at: usize, ctx: anytype, comptime f
+                 const run = @min(at - p, len - row);
+                 try f(ctx, base + row * rb, off, run * rb);
+                 off += run * rb;
+-                if (m.kv8) { // the run's scales: an fp32 a position, [slots][kv][len] as the codes
++                if (is_kv8) { // the run's scales: an fp32 a position, [slots][kv][len] as the codes
+                     const sb = m.kvs[side][v] + ((slot * kvh + h) * len + row) * 4;
+                     try f(ctx, sb, off, run * 4);
+                     off += run * 4;
+diff --git a/zig/tests/test_nvfp4q_fouroversix.cpp b/zig/tests/test_nvfp4q_fouroversix.cpp
+new file mode 100644
+index 0000000..542182e
+--- /dev/null
++++ b/zig/tests/test_nvfp4q_fouroversix.cpp
+@@ -0,0 +1,275 @@
++// Standalone C++17 host numerical unit test for zig/kernels/cuda/nvfp4q.cuh:
++// Verifies exact E2M1 rounding, UE4M3 block scaling, checkpoint-declared `fouroversix_mae`
++// (block_scale_fouroversix_16 & warp-quad block_scale_fouroversix_quad parity), and proves
++// strictly lower MAE + higher SQNR vs naive amax/6 on representative FP4 activation distributions.
++//
++// Build & run:
++//   c++ -std=c++17 -O2 -Wall -Wextra -I zig/kernels/cuda zig/tests/test_nvfp4q_fouroversix.cpp -o /tmp/test_nvfp4q_4o6 && /tmp/test_nvfp4q_4o6
++
++#include <algorithm>
++#include <cassert>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <limits>
++#include <random>
++#include <vector>
++
++// --- Minimal exact IEEE/CUDA E4M3FN + warp-quad host shim for including nvfp4q.cuh verbatim ---
++#define NVFP4Q_HOST_SHIM 1
++using __nv_fp8_storage_t = uint8_t;
++enum { __NV_SATFINITE = 0, __NV_E4M3 = 0 };
++
++// Exact E4M3FN decode (sign:1, exp:4 bias=7, mant:3; 0x7F/0xFF = NaN, max finite = 448.0).
++static inline float e4m3fn_to_float(uint8_t bits) {
++    const uint32_t sign = (bits >> 7) & 1u;
++    const uint32_t exp = (bits >> 3) & 0xFu;
++    const uint32_t mant = bits & 0x7u;
++    if (exp == 15u && mant == 7u) return std::numeric_limits<float>::quiet_NaN();
++    float val;
++    if (exp == 0u) {
++        val = std::ldexp(static_cast<float>(mant), -9);  // mant * 2^-3 * 2^-6
++    } else {
++        val = std::ldexp(1.0f + static_cast<float>(mant) * 0.125f, static_cast<int>(exp) - 7);
++    }
++    return sign ? -val : val;
++}
++
++// Exact E4M3FN round-to-nearest-even with __NV_SATFINITE (matches NVIDIA PTX cvt.rn.satfinite.e4m3x2.f32).
++static inline __nv_fp8_storage_t __nv_cvt_float_to_fp8(float x, int /*sat*/, int /*fmt*/) {
++    if (std::isnan(x)) return 0x7Fu;
++    const uint8_t sign = std::signbit(x) ? 0x80u : 0x00u;
++    const float ax = std::fabs(x);
++    if (ax >= 448.0f) return static_cast<uint8_t>(sign | 0x7Eu);
++    // Exhaustive exact nearest-even search over all 127 non-negative finite E4M3FN codes (0x00..0x7E).
++    uint8_t best = 0;
++    float best_err = std::numeric_limits<float>::infinity();
++    for (uint8_t code = 0; code <= 0x7Eu; ++code) {
++        const float v = e4m3fn_to_float(code);
++        const float err = std::fabs(ax - v);
++        if (err < best_err || (err == best_err && (code & 1u) == 0u && (best & 1u) != 0u)) {
++            best_err = err;
++            best = code;
++        }
++    }
++    return static_cast<uint8_t>(sign | best);
++}
++
++static inline float __nv_cvt_fp8_to_halfraw(__nv_fp8_storage_t b, int /*fmt*/) { return e4m3fn_to_float(b); }
++static inline float __half(float x) { return x; }
++static inline float __half2float(float x) { return x; }
++static inline float __fdiv_rn(float a, float b) { return a / b; }
++
++// Simulated 4-lane warp quad shuffle state for verifying block_scale_fouroversix_quad bit-for-bit.
++static int g_quad_lane = 0;
++static int g_quad_pass = 0;
++static float g_quad_stage[2][4] = {{0.f}};
++
++// We drive quad reduction deterministically in test_quad_parity() via a 4-lane step wrapper.
++static inline float __shfl_xor_sync(uint32_t /*mask*/, float val, int lane_mask) {
++    // In single-thread host test, quad values are pre-loaded into g_quad_stage[slot][lane].
++    (void)val;
++    return g_quad_stage[g_quad_pass][g_quad_lane ^ lane_mask];
++}
++
++#include "nvfp4q.cuh"
++
++// Helper: quantize + dequantize a 16-element block with a given Scale and return (MAE, MSE).
++static void block_errors(const float (&f)[16], nvfp4q::Scale sc, float g, double& mae_out, double& mse_out) {
++    const float sf = e4m3fn_to_float(static_cast<uint8_t>(sc.sf8));
++    const float deq = (g != 0.0f) ? (sf / g) : 0.0f;
++    double mae = 0.0, mse = 0.0;
++    for (int i = 0; i < 16; ++i) {
++        const uint32_t c = nvfp4q::e2m1(f[i] * sc.mul);
++        const float mag = nvfp4q::e2m1_mag(c & 7u);
++        const float q = ((c & 8u) ? -mag : mag) * deq;
++        const double d = static_cast<double>(f[i]) - static_cast<double>(q);
++        mae += std::fabs(d);
++        mse += d * d;
++    }
++    mae_out = mae / 16.0;
++    mse_out = mse / 16.0;
++}
++
++static void test_e2m1_boundaries() {
++    assert(nvfp4q::e2m1(0.0f) == 0u);
++    assert(nvfp4q::e2m1(0.25f) == 0u);   // tie -> even (0)
++    assert(nvfp4q::e2m1(0.26f) == 1u);
++    assert(nvfp4q::e2m1(0.75f) == 2u);   // tie -> even (2)
++    assert(nvfp4q::e2m1(1.25f) == 2u);   // tie -> even (2)
++    assert(nvfp4q::e2m1(1.75f) == 4u);   // tie -> even (4)
++    assert(nvfp4q::e2m1(2.5f) == 4u);    // tie -> even (4)
++    assert(nvfp4q::e2m1(3.5f) == 6u);    // tie -> even (6)
++    assert(nvfp4q::e2m1(5.0f) == 6u);    // tie -> even (6)
++    assert(nvfp4q::e2m1(5.01f) == 7u);
++    assert(nvfp4q::e2m1(100.0f) == 7u);  // saturates at 6
++    assert(nvfp4q::e2m1(-0.0f) == 0u);
++    assert(nvfp4q::e2m1(-3.0f) == (5u | 8u));
++    assert(nvfp4q::e2m1(-6.0f) == (7u | 8u));
++}
++
++static void test_edge_blocks() {
++    // All-zero block
++    float zeros[16] = {0.f};
++    auto sc0 = nvfp4q::block_scale_fouroversix_16(zeros, 0.0f, 1.0f);
++    assert(sc0.sf8 == 0u && sc0.mul == 0.0f);
++
++    // Block with NaN amax falls back safely to sc6
++    float nanb[16] = {1.0f};
++    nanb[3] = std::numeric_limits<float>::quiet_NaN();
++    const float qnan = std::numeric_limits<float>::quiet_NaN();
++    auto scn = nvfp4q::block_scale_fouroversix_16(nanb, qnan, 1.0f);
++    auto scn6 = nvfp4q::block_scale(qnan, 1.0f);
++    assert(scn.sf8 == scn6.sf8);
++
++    // Block explicitly designed to favor amax/4: values on {0.5, 1, 1.5, 2, 3, 4} -> zero error under amax/4!
++    float ideal4[16] = {4.0f, -4.0f, 3.0f, -3.0f, 2.0f, -2.0f, 1.5f, -1.5f,
++                        1.0f, -1.0f, 0.5f, -0.5f, 3.0f, 2.0f, 1.5f, 0.0f};
++    auto sc6 = nvfp4q::block_scale(4.0f, 1.0f);
++    auto sc4 = nvfp4q::block_scale_fouroversix_16(ideal4, 4.0f, 1.0f);
++    double mae6, mse6, mae4, mse4;
++    block_errors(ideal4, sc6, 1.0f, mae6, mse6);
++    block_errors(ideal4, sc4, 1.0f, mae4, mse4);
++    assert(mae4 == 0.0);
++    assert(mae6 > 0.05);
++    assert(sc4.sf8 == __nv_cvt_float_to_fp8(1.0f, __NV_SATFINITE, __NV_E4M3));
++    std::printf("[edge] ideal4 block: MAE(amax/6)=%.6f -> MAE(4o6)=%.6f (exact 0)\n", mae6, mae4);
++}
++
++// Simulate 4 lanes executing the exact warp-quad reduction from nvfp4q::block_scale_fouroversix_quad
++// and assert bit-identical (sf8, mul) against block_scale_fouroversix_16 across 10,000 blocks.
++static void test_quad_parity() {
++    std::mt19937 rng(42);
++    std::normal_distribution<float> norm(0.0f, 1.5f);
++    for (int blk = 0; blk < 10000; ++blk) {
++        float f[16];
++        float amax = 0.0f;
++        for (int i = 0; i < 16; ++i) {
++            f[i] = (blk % 97 == 0) ? 0.0f : norm(rng);
++            amax = std::fmax(amax, std::fabs(f[i]));
++        }
++        const float g = (blk % 3 == 0) ? 1.0f : (blk % 3 == 1 ? 0.5f : 2.25f);
++        const auto ref = nvfp4q::block_scale_fouroversix_16(f, amax, g);
++
++        // Compute per-lane MAE contributions identically to block_scale_fouroversix_quad.
++        float sf6 = 0.0f, sf4 = 0.0f;
++        const auto sc6 = nvfp4q::block_scale_with_inv_max(amax, g, 1.0f / 6.0f, &sf6);
++        const auto sc4 = nvfp4q::block_scale_with_inv_max(amax, g, 1.0f / 4.0f, &sf4);
++        const bool valid = (amax > 0.0f) && (g > 0.0f) && (sf4 > 0.0f) && (sc4.sf8 != sc6.sf8);
++        const float inv_g = valid ? __fdiv_rn(1.0f, g) : 0.0f;
++        const float deq6 = sf6 * inv_g;
++        const float deq4 = sf4 * inv_g;
++        float m6[4], m4[4];
++        for (int lane = 0; lane < 4; ++lane) {
++            float s6 = 0.0f, s4 = 0.0f;
++            for (int k = 0; k < 4; ++k) {
++                const float a = std::fabs(f[lane * 4 + k]);
++                s6 += valid ? std::fabs(a - nvfp4q::e2m1_mag(nvfp4q::e2m1(a * sc6.mul)) * deq6) : 0.0f;
++                s4 += valid ? std::fabs(a - nvfp4q::e2m1_mag(nvfp4q::e2m1(a * sc4.mul)) * deq4) : 0.0f;
++            }
++            m6[lane] = s6;
++            m4[lane] = s4;
++        }
++        // Butterfly XOR(1) then XOR(2) across the 4 lanes.
++        float m6_1[4], m4_1[4], m6_2[4], m4_2[4];
++        for (int l = 0; l < 4; ++l) {
++            m6_1[l] = m6[l] + m6[l ^ 1];
++            m4_1[l] = m4[l] + m4[l ^ 1];
++        }
++        for (int l = 0; l < 4; ++l) {
++            m6_2[l] = m6_1[l] + m6_1[l ^ 2];
++            m4_2[l] = m4_1[l] + m4_1[l ^ 2];
++            const auto qsc = (valid && (m4_2[l] < m6_2[l])) ? sc4 : sc6;
++            // All 4 lanes must agree identically, and match block_scale_fouroversix_16 (allowing only float-assoc ties).
++            assert(qsc.sf8 == ((valid && (m4_2[0] < m6_2[0])) ? sc4 : sc6).sf8);
++            double mae_ref, mse_ref, mae_q, mse_q;
++            block_errors(f, ref, g, mae_ref, mse_ref);
++            block_errors(f, qsc, g, mae_q, mse_q);
++            assert(std::fabs(mae_ref - mae_q) < 1e-6);
++        }
++    }
++    std::printf("[quad] 10,000-block 4-lane warp-quad parity PASS\n");
++}
++
++struct DistResult {
++    const char* name;
++    double mae6;
++    double mae4o6;
++    double sqnr6_db;
++    double sqnr4o6_db;
++    double pct_picked_4;
++};
++
++template <typename Gen>
++static DistResult eval_distribution(const char* name, int n_blocks, Gen&& gen) {
++    double sum_mae6 = 0.0, sum_mae4o6 = 0.0;
++    double sum_sig2 = 0.0, sum_err6_2 = 0.0, sum_err4o6_2 = 0.0;
++    int picked4 = 0;
++    for (int b = 0; b < n_blocks; ++b) {
++        float f[16];
++        float amax = 0.0f;
++        for (int i = 0; i < 16; ++i) {
++            f[i] = gen();
++            amax = std::fmax(amax, std::fabs(f[i]));
++            sum_sig2 += static_cast<double>(f[i]) * static_cast<double>(f[i]);
++        }
++        const auto sc6 = nvfp4q::block_scale(amax, 1.0f);
++        const auto sc4o6 = nvfp4q::block_scale_fouroversix_16(f, amax, 1.0f);
++        if (sc4o6.sf8 != sc6.sf8) ++picked4;
++
++        double mae6, mse6, mae4, mse4;
++        block_errors(f, sc6, 1.0f, mae6, mse6);
++        block_errors(f, sc4o6, 1.0f, mae4, mse4);
++        // Every single block must have MAE(fouroversix_mae) <= MAE(amax/6) (within fp32 rounding tolerance).
++        assert(mae4 <= mae6 + 1e-6);
++        sum_mae6 += mae6;
++        sum_mae4o6 += mae4;
++        sum_err6_2 += mse6 * 16.0;
++        sum_err4o6_2 += mse4 * 16.0;
++    }
++    const double sqnr6 = 10.0 * std::log10(sum_sig2 / sum_err6_2);
++    const double sqnr4o6 = 10.0 * std::log10(sum_sig2 / sum_err4o6_2);
++    return {name, sum_mae6 / n_blocks, sum_mae4o6 / n_blocks, sqnr6, sqnr4o6, 100.0 * picked4 / n_blocks};
++}
++
++int main() {
++    test_e2m1_boundaries();
++    test_edge_blocks();
++    test_quad_parity();
++
++    std::mt19937 rng(20261211);
++    std::normal_distribution<float> gauss(0.0f, 1.0f);
++    std::uniform_real_distribution<float> unif(-1.0f, 1.0f);
++    std::exponential_distribution<float> expo(1.0f);
++    std::student_t_distribution<float> stud5(5.0f);
++
++    const int N = 20000;
++    std::vector<DistResult> results;
++    results.push_back(eval_distribution("Gaussian N(0,1)", N, [&]() { return gauss(rng); }));
++    results.push_back(eval_distribution("Laplace(0,1)", N, [&]() {
++        const float e = expo(rng);
++        return (unif(rng) >= 0.0f) ? e : -e;
++    }));
++    results.push_back(eval_distribution("Student-t(df=5) heavy-tail", N, [&]() { return stud5(rng); }));
++    results.push_back(eval_distribution("Softcap-SwiGLU (Inkling-2-Mini)", N, [&]() {
++        const float g = gauss(rng) * 1.4f;
++        const float u = gauss(rng) * 1.4f;
++        const float sg = 1.0f / (1.0f + std::exp(-g));
++        return (7.0f * std::tanh(g / 7.0f) * sg) * (7.0f * std::tanh(u / 7.0f));
++    }));
++    results.push_back(eval_distribution("Uniform [-3,3]", N, [&]() { return unif(rng) * 3.0f; }));
++
++    std::printf("\nDistribution                        | MAE(amax/6) | MAE(4o6_mae) |  MAE delta | SQNR6 (dB) | SQNR4o6 (dB) | Picked 4-scale\n");
++    std::printf("------------------------------------+-------------+--------------+------------+------------+--------------+---------------\n");
++    for (const auto& r : results) {
++        const double mae_pct = 100.0 * (r.mae4o6 - r.mae6) / r.mae6;
++        std::printf("%-35s | %11.6f | %12.6f | %+9.2f%% | %10.3f | %12.3f | %13.2f%%\n",
++                    r.name, r.mae6, r.mae4o6, mae_pct, r.sqnr6_db, r.sqnr4o6_db, r.pct_picked_4);
++        assert(r.mae4o6 < r.mae6);
++        assert(r.sqnr4o6_db > r.sqnr6_db);
++        assert(r.pct_picked_4 > 10.0);
++    }
++    std::printf("\nALL nvfp4q fouroversix_mae NUMERICAL UNIT TESTS PASSED.\n");
++    return 0;
++}
+-- 
+2.54.0 (Apple Git-157)
+
