@@ -1,0 +1,194 @@
+--- a/v2/tooling/host_mini_swe.py
++++ b/v2/tooling/host_mini_swe.py
+@@ -21,6 +21,8 @@
+ import asyncio
+ import json
+ import platform
++import shlex
++import threading
+ from pathlib import Path
+ from typing import Any
+ 
+@@ -31,19 +33,42 @@
+ from harbor.models.agent.context import AgentContext
+ 
+ _MARKER = "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
++_DEFAULT_LINUX_UNAME: dict[str, str] = {
++    "system": "Linux",
++    "node": "sandbox",
++    "release": "",
++    "version": "",
++    "machine": "x86_64",
++}
+ 
+ 
+ class HarborSandboxEnvironment:
+     """mini-swe-agent ``Environment`` backed by a Harbor ``BaseEnvironment.exec``."""
+ 
+     def __init__(self, environment: BaseEnvironment, loop: asyncio.AbstractEventLoop,
+-                 *, cwd: str, env: dict[str, str], timeout: int):
++                 *, cwd: str, env: dict[str, str], timeout: int,
++                 uname: dict[str, str] | None = None):
+         self._environment, self._loop = environment, loop
+         self.cwd, self.env, self.timeout = cwd, dict(env), timeout
++        self._cancelled = threading.Event()
++        if uname is not None:
++            self._uname = dict(uname)
++        elif platform.system() == "Linux":
++            self._uname = dict(platform.uname()._asdict())
++        else:
++            # Never leak host macOS/Darwin uname into Linux container prompt templates
++            # (prevents mini_toolcall.yaml from emitting Darwin `sed -i ''` warnings).
++            self._uname = dict(_DEFAULT_LINUX_UNAME)
++
++    def cancel(self) -> None:
++        """Mark sandbox cancelled so an orphaned worker thread cannot race with teardown or verifier."""
++        self._cancelled.set()
+ 
+     def execute(self, action: dict, cwd: str = "", *, timeout: int | None = None) -> dict[str, Any]:
+         from minisweagent.exceptions import Submitted
+ 
++        if self._cancelled.is_set():
++            raise RuntimeError("HarborSandboxEnvironment cancelled")
+         command = action.get("command", "")
+         t = timeout or self.timeout
+         # exec is async on the harbor side; the agent loop runs in a worker thread.
+@@ -60,6 +85,8 @@
+             output = {"output": "", "returncode": -1,
+                       "exception_info": f"An error occurred while executing the command: {e}",
+                       "extra": {"exception_type": type(e).__name__, "exception": str(e)}}
++        if self._cancelled.is_set():
++            raise RuntimeError("HarborSandboxEnvironment cancelled")
+         lines = output["output"].lstrip().splitlines(keepends=True)
+         if lines and lines[0].strip() == _MARKER and output["returncode"] == 0:
+             submission = "".join(lines[1:])
+@@ -69,7 +96,7 @@
+ 
+     def get_template_vars(self, **kwargs) -> dict[str, Any]:
+         return {"cwd": self.cwd, "env": self.env, "timeout": self.timeout,
+-                **platform.uname()._asdict(), **kwargs}
++                **self._uname, **kwargs}
+ 
+     def serialize(self) -> dict:
+         return {"info": {"config": {"environment": {"cwd": self.cwd, "env": self.env, "timeout": self.timeout},
+@@ -81,7 +108,8 @@
+ 
+     def __init__(self, *args, config_file: str | None = None, cwd: str | None = None,
+                  step_limit: int | None = None, cost_limit: float | None = None,
+-                 command_timeout: int | None = None, deterministic_outputs_file: str | None = None,
++                 command_timeout: int | None = None, wall_time_limit_seconds: int | None = None,
++                 deterministic_outputs_file: str | None = None,
+                  **kwargs):
+         super().__init__(*args, **kwargs)
+         self._config_file = config_file or "mini"
+@@ -89,6 +117,7 @@
+         self._step_limit = step_limit
+         self._cost_limit = cost_limit
+         self._command_timeout = command_timeout
++        self._wall_time_limit_seconds = wall_time_limit_seconds
+         self._det_file = deterministic_outputs_file
+ 
+     @staticmethod
+@@ -105,6 +134,26 @@
+     async def _detect_cwd(self, environment: BaseEnvironment) -> str:
+         r = await environment.exec(command="cd /app 2>/dev/null || cd /testbed 2>/dev/null || cd /; pwd")
+         return (r.stdout or "/").strip().splitlines()[-1] if r.stdout else "/"
++
++    async def _detect_uname(self, environment: BaseEnvironment) -> dict[str, str]:
++        """Detect the container's own uname so host macOS/Darwin never leaks into Linux templates."""
++        try:
++            r = await environment.exec(
++                command="uname -s && uname -n && uname -r && uname -v && uname -m",
++                timeout_sec=30,
++            )
++            lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
++            if getattr(r, "return_code", 1) == 0 and len(lines) >= 5:
++                return {
++                    "system": lines[0],
++                    "node": lines[1],
++                    "release": lines[2],
++                    "version": lines[3],
++                    "machine": lines[4],
++                }
++        except Exception as e:
++            self.logger.warning(f"container uname detection failed, using Linux fallback: {e}")
++        return dict(_DEFAULT_LINUX_UNAME)
+ 
+     def _build_model(self, model_cfg: dict):
+         if self._det_file:
+@@ -123,26 +172,65 @@
+             agent_cfg["step_limit"] = int(self._step_limit)
+         if self._cost_limit is not None:
+             agent_cfg["cost_limit"] = float(self._cost_limit)
++        if self._wall_time_limit_seconds is not None:
++            agent_cfg["wall_time_limit_seconds"] = int(self._wall_time_limit_seconds)
++        elif not agent_cfg.get("wall_time_limit_seconds"):
++            # Match locked_mini_swe.py:61 (`budget - 60`, default 2940s for 50m task budget)
++            # so DefaultAgent exits cleanly before Harbor AgentTimeoutError without .git/index.lock races.
++            budget = int(getattr(self, "_timeout_sec", None) or 3000)
++            agent_cfg["wall_time_limit_seconds"] = max(60, budget - 60)
+         self.logs_dir.mkdir(parents=True, exist_ok=True)
+         agent_cfg["output_path"] = self.logs_dir / "mini-swe-agent.trajectory.json"
+ 
+         cwd = self._cwd or await self._detect_cwd(environment)
++        uname = await self._detect_uname(environment)
+         env_cfg = config.get("environment", {})
+         sandbox = HarborSandboxEnvironment(
+             environment, asyncio.get_running_loop(), cwd=cwd, env=env_cfg.get("env", {}),
+             timeout=int(self._command_timeout or env_cfg.get("timeout", 60)),
++            uname=uname,
+         )
+         model = self._build_model(config.get("model", {}))
+         agent = DefaultAgent(model, sandbox, **agent_cfg)
+         self.logger.info(f"host-mini-swe-agent: cwd={cwd} model={self.model_name} config={self._config_file}")
+-        result = await asyncio.to_thread(agent.run, instruction)
+-        (self.logs_dir / "result.json").write_text(json.dumps(
+-            {"exit_status": result.get("exit_status"), "n_calls": agent.n_calls, "cost": agent.cost}, indent=1))
+-        # Persist the model patch on the host side (before the verifier resets test files).
+-        r = await environment.exec(command=f"cd {cwd} && git add -A && git diff --cached", timeout_sec=120)
+-        (self.logs_dir / "model.patch").write_text(r.stdout or "")
+-        await environment.exec(command=f"cd {cwd} && git reset -q", timeout_sec=60)
++        result: dict[str, Any] = {}
++        run_exc: BaseException | None = None
+         try:
+-            context.n_input_tokens = getattr(model, "n_input_tokens", None) or context.n_input_tokens
+-        except Exception:
+-            pass
++            result = await asyncio.to_thread(agent.run, instruction) or {}
++        except BaseException as e:
++            sandbox.cancel()
++            run_exc = e
++            raise
++        finally:
++            sandbox.cancel()
++            try:
++                exit_status = result.get("exit_status") if isinstance(result, dict) else None
++                if exit_status is None and run_exc is not None:
++                    exit_status = type(run_exc).__name__
++                (self.logs_dir / "result.json").write_text(json.dumps(
++                    {"exit_status": exit_status, "n_calls": getattr(agent, "n_calls", 0),
++                     "cost": getattr(agent, "cost", 0.0)}, indent=1))
++            except Exception as e:
++                self.logger.warning(f"result.json write failed: {e}")
++            # Persist the model patch on the host side even if agent.run raised
++            # (e.g. BadRequestError, RuntimeError, LimitsExceeded, CancelledError)
++            # before the verifier resets test files (mirrors locked_mini_swe.py).
++            q_cwd = shlex.quote(cwd)
++            try:
++                r = await environment.exec(
++                    command=f"cd {q_cwd} && if git add -A; then git diff --cached; else git diff HEAD; fi",
++                    timeout_sec=120,
++                )
++                patch_text = r.stdout or ""
++                (self.logs_dir / "model.patch").write_text(patch_text)
++                self.logger.info(f"model.patch bytes: {len(patch_text.encode('utf-8'))}")
++            except Exception as e:
++                self.logger.warning(f"patch capture failed: {e}")
++            try:
++                await environment.exec(command=f"cd {q_cwd} && git reset -q", timeout_sec=60)
++            except Exception as e:
++                self.logger.warning(f"git reset after patch capture failed: {e}")
++            try:
++                context.n_input_tokens = getattr(model, "n_input_tokens", None) or context.n_input_tokens
++            except Exception:
++                pass
