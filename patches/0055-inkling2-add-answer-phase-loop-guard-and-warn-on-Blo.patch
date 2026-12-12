@@ -1,0 +1,474 @@
+From 30eeb59d74b7723dd21a4aa8b899662c5a40d42a Mon Sep 17 00:00:00 2001
+From: Mladen Lotar <994234+lotar@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 11:00:03 +0100
+Subject: [PATCH 55/56] inkling2: add answer-phase loop guard and warn on Block
+ Verification fallback
+
+---
+ zig/src/core/lanes/long_loop.zig           |  18 ++-
+ zig/src/core/lanes/long_loop_test.zig      | 124 ++++++++++++++++++++
+ zig/src/core/lanes/stream.zig              | 126 ++++++++++++++++++---
+ zig/src/families/inkling2/mini_backend.zig |   2 +
+ zig/src/families/inkling2/mini_bv.zig      |  42 +++++++
+ 5 files changed, 295 insertions(+), 17 deletions(-)
+
+diff --git a/zig/src/core/lanes/long_loop.zig b/zig/src/core/lanes/long_loop.zig
+index d8b322d..191519c 100644
+--- a/zig/src/core/lanes/long_loop.zig
++++ b/zig/src/core/lanes/long_loop.zig
+@@ -7,6 +7,11 @@ pub const gram = 32;
+ pub const min_period = 9;
+ /// The repeat that fires: a whole period, and at least this many tokens, each equal to the one a period before.
+ pub const min_repeat = 1024;
++/// Answer-phase loop thresholds: high enough that legitimate code indentation/boilerplate never trips,
++/// while runaway heredoc/repetition cycles terminate cleanly instead of spinning to max_tokens.
++pub const answer_short_min_run: usize = 512;
++pub const answer_warm_in: usize = 64;
++pub const answer_long_min_repeat: usize = 1024;
+ 
+ /// Each indexed run's end (an emitted() position) chained to the previous end with the same hash.
+ pub const Index = struct {
+@@ -19,6 +24,12 @@ pub const Index = struct {
+         x.prev.deinit(gpa);
+     }
+ 
++    pub fn reset(x: *Index) void {
++        x.last.clearRetainingCapacity();
++        x.prev.clearRetainingCapacity();
++        x.upto = 0;
++    }
++
+     /// Reserve every possible new run before publishing tokens or changing the index's logical state.
+     pub fn reserve(x: *Index, gpa: Allocator, upto: usize) !void {
+         if (upto <= x.upto) return;
+@@ -47,12 +58,17 @@ pub const Index = struct {
+ 
+     /// The period back to the run's latest end `min_period`+ back, if max(period, min_repeat) tokens repeat it.
+     pub fn cycleAt(x: *const Index, head: []const u32, tail: []const u32, n: usize) ?u32 {
++        return x.cycleAtMin(head, tail, n, min_repeat);
++    }
++
++    /// Same as cycleAt with an explicit minimum repeated-token threshold `min_rep`.
++    pub fn cycleAtMin(x: *const Index, head: []const u32, tail: []const u32, n: usize, min_rep: usize) ?u32 {
+         if (n < gram + min_period) return null;
+         var q: u32 = x.last.get(hash(head, tail, n)) orelse return null;
+         while (q > 0 and q + min_period > n) q = x.prev.items[q - 1];
+         if (q == 0) return null;
+         const p = n - q;
+-        const need = @max(p, min_repeat);
++        const need = @max(p, min_rep);
+         if (n < need + p) return null;
+         for (1..need + 1) |k| if (at(head, tail, n - k) != at(head, tail, n - k - p)) return null;
+         return @intCast(p);
+diff --git a/zig/src/core/lanes/long_loop_test.zig b/zig/src/core/lanes/long_loop_test.zig
+index 585ae6a..f2332c9 100644
+--- a/zig/src/core/lanes/long_loop_test.zig
++++ b/zig/src/core/lanes/long_loop_test.zig
+@@ -34,3 +34,127 @@ test "the loop guard closes a long repeated passage's reasoning at one token, a
+     try std.testing.expectEqual(want, try closesAt(1));
+     try std.testing.expectEqual(want, try closesAt(6));
+ }
++
++
++test "answer-phase loop guard catches short and long heredoc cycles without cutting normal boilerplate" {
++    const gpa = std.testing.allocator;
++    {
++        var s = try stream.Stream.init(gpa, .{
++            .id = "ans-short",
++            .prompt = &.{1},
++            .max_new = 2000,
++            .think_close = &.{ 90, 91, 92 },
++            .think_end = 91,
++            .loop_guard = true,
++        });
++        defer s.deinit(gpa);
++        var thk: [21]u32 = undefined;
++        for (0..20) |i| thk[i] = @intCast(500 + i);
++        thk[20] = 91;
++        _ = try s.commit(gpa, &thk, &.{});
++        try std.testing.expect(!s.think_open and s.answer_from.? == 21);
++
++        var ans: std.ArrayList(u32) = .empty;
++        defer ans.deinit(gpa);
++        for (0..stream.answer_warm_in) |i| try ans.append(gpa, @intCast(2000 + i));
++        for (0..300) |i| try ans.append(gpa, if (i % 2 == 0) 40 else 41);
++        try std.testing.expectEqual(ans.items.len, try s.commit(gpa, ans.items, &.{}));
++        try std.testing.expect(!s.finished and s.answer_loop_period == null);
++
++        var more: [250]u32 = undefined;
++        for (0..more.len) |i| more[i] = if ((300 + i) % 2 == 0) 40 else 41;
++        const landed = try s.commit(gpa, &more, &.{});
++        try std.testing.expect(s.finished and s.reason == .stop);
++        try std.testing.expectEqual(@as(?u32, 2), s.answer_loop_period);
++        try std.testing.expectEqual(@as(usize, 214), landed);
++    }
++
++    const runLongAns = struct {
++        fn go(step: usize) !usize {
++            var prng = std.Random.DefaultPrng.init(17);
++            const r = prng.random();
++            var s = try stream.Stream.init(gpa, .{
++                .id = "ans-long",
++                .prompt = &.{1},
++                .max_new = 4000,
++                .think_close = &.{ 90, 91, 92 },
++                .think_end = 91,
++                .loop_guard = true,
++            });
++            defer s.deinit(gpa);
++            _ = try s.commit(gpa, &.{ 101, 102, 91 }, &.{});
++            var tokens: std.ArrayList(u32) = .empty;
++            defer tokens.deinit(gpa);
++            for (0..100) |_| try tokens.append(gpa, 1000 + r.uintLessThan(u32, 40000));
++            var heredoc: [48]u32 = undefined;
++            for (&heredoc) |*t| t.* = 1000 + r.uintLessThan(u32, 40000);
++            while (tokens.items.len < 2000) try tokens.append(gpa, heredoc[(tokens.items.len - 100) % heredoc.len]);
++            var at: usize = 0;
++            while (at < tokens.items.len and !s.finished) {
++                const win = tokens.items[at..@min(at + step, tokens.items.len)];
++                const take = if (stream.loopCut(&s, win)) |cut| win[0 .. cut + 1] else win;
++                _ = try s.commit(gpa, take, &.{});
++                at += take.len;
++            }
++            try std.testing.expect(s.finished and s.reason == .stop);
++            try std.testing.expectEqual(@as(?u32, 48), s.answer_loop_period);
++            return s.emitted().len - s.answer_from.?;
++        }
++    }.go;
++    const want_ans = 100 + 48 + stream.answer_long_min_repeat;
++    try std.testing.expectEqual(want_ans, try runLongAns(1));
++    try std.testing.expectEqual(want_ans, try runLongAns(6));
++
++    {
++        var prng = std.Random.DefaultPrng.init(29);
++        const r = prng.random();
++        var s = try stream.Stream.init(gpa, .{
++            .id = "think-to-ans-copy",
++            .prompt = &.{1},
++            .max_new = 4000,
++            .think_close = &.{ 90, 91, 92 },
++            .think_end = 91,
++            .loop_guard = true,
++        });
++        defer s.deinit(gpa);
++        var code_block: [1500]u32 = undefined;
++        for (&code_block) |*t| t.* = 5000 + r.uintLessThan(u32, 40000);
++        _ = try s.commit(gpa, &code_block, &.{});
++        _ = try s.commit(gpa, &.{91}, &.{});
++        try std.testing.expect(!s.finished and !s.think_open);
++        _ = try s.commit(gpa, &code_block, &.{});
++        try std.testing.expect(!s.finished and s.answer_loop_period == null);
++    }
++
++    // 4. Inkling-2 reasoning_effort=none (think_start/think_end configured, but reply skips thinking):
++    {
++        var prng = std.Random.DefaultPrng.init(41);
++        const r = prng.random();
++        var s = try stream.Stream.init(gpa, .{
++            .id = "ink2-effort-none",
++            .prompt = &.{1},
++            .max_new = 3072,
++            .think_close = &.{91},
++            .think_end = 91,
++            .loop_guard = true,
++        });
++        defer s.deinit(gpa);
++        var line: [20]u32 = undefined;
++        for (&line) |*t| t.* = 3000 + r.uintLessThan(u32, 30000);
++        var tokens: std.ArrayList(u32) = .empty;
++        defer tokens.deinit(gpa);
++        try tokens.append(gpa, 200001);
++        try tokens.append(gpa, 200004);
++        while (tokens.items.len < 2000) try tokens.append(gpa, line[(tokens.items.len - 2) % line.len]);
++        var at: usize = 0;
++        while (at < tokens.items.len and !s.finished) {
++            const win = tokens.items[at..@min(at + 6, tokens.items.len)];
++            const take = if (stream.loopCut(&s, win)) |cut| win[0 .. cut + 1] else win;
++            _ = try s.commit(gpa, take, &.{});
++            at += take.len;
++        }
++        try std.testing.expect(s.finished and s.reason == .stop);
++        try std.testing.expectEqual(@as(?u32, 20), s.answer_loop_period);
++        try std.testing.expectEqual(@as(usize, 2 + 20 + stream.answer_long_min_repeat), s.emitted().len);
++    }
++}
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index 00faf77..d986b48 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -51,13 +51,37 @@ fn cycleAt(head: []const u32, tail: []const u32, n: usize) ?u32 {
+     return null;
+ }
+ 
+-/// Return the first token index in a candidate batch that would fire the guard.
++/// Return the first token index in a candidate batch that would fire either the think-phase
++/// or answer-phase loop guard.
+ pub fn loopCut(s: *const Stream, tokens: []const u32) ?usize {
+-    if (!s.loop_guard or !s.think_open or s.think_end < 0 or s.loop_period != null) return null;
++    if (!s.loop_guard) return null;
++    var sim_think = s.think_open;
++    var sim_ans_from = s.answer_from;
++    const base = s.emitted().len;
+     for (tokens, 0..) |token, i| {
+-        if (@as(i64, token) == s.think_end) return null;
+-        const n = s.emitted().len + i + 1;
+-        if (cycleAt(s.emitted(), tokens, n) != null or s.long_loop.cycleAt(s.emitted(), tokens, n) != null) return i;
++        const n = base + i + 1;
++        if (@as(i64, token) == s.think_end) {
++            sim_think = false;
++            if (sim_ans_from == null) sim_ans_from = n;
++            continue;
++        }
++        if (sim_think) {
++            if (s.think_end >= 0 and s.loop_period == null) {
++                if (cycleAt(s.emitted(), tokens, n) != null or s.long_loop.cycleAt(s.emitted(), tokens, n) != null) return i;
++            }
++        } else if (s.answer_loop_period == null and s.force.items.len == 0) {
++            const ans_start = sim_ans_from orelse 0;
++            if (n > ans_start) {
++                const ans_len = n - ans_start;
++                const ans_comm = if (base >= ans_start) s.emitted()[ans_start..] else &[_]u32{};
++                const extra_off = if (ans_start > base) ans_start - base else 0;
++                const ans_extra = tokens[extra_off..];
++                const long_hit = if (ans_start <= base) s.answer_long_loop.cycleAtMin(ans_comm, ans_extra, ans_len, long_loop.answer_long_min_repeat) else null;
++                if (answerCycleAt(ans_comm, ans_extra, ans_len) != null or long_hit != null) {
++                    return i;
++                }
++            }
++        }
+     }
+     return null;
+ }
+@@ -67,6 +91,35 @@ pub fn detectLoop(emitted: []const u32) ?u32 {
+     return cycleAt(emitted, &.{}, emitted.len);
+ }
+ 
++/// Answer-phase short cycle detector: requires a longer run (`answer_short_min_run = 512`) and warm-in (`64`)
++/// so legitimate repetitive code/tables/JSON arrays in answers never false-trigger while runaway heredoc loops stop fast.
++pub fn answerCycleAt(head: []const u32, tail: []const u32, n: usize) ?u32 {
++    const min_run: usize = long_loop.answer_short_min_run;
++    const warm_in: usize = long_loop.answer_warm_in;
++    if (n < min_run + 1) return null;
++    for (1..loop_max_period + 1) |period| {
++        if (n < min_run + period) break;
++        if (n - min_run - period < warm_in) break;
++        var matches = true;
++        for (1..min_run + 1) |k| {
++            const right = n - k;
++            const left = right - period;
++            const right_token = if (right < head.len) head[right] else tail[right - head.len];
++            const left_token = if (left < head.len) head[left] else tail[left - head.len];
++            if (right_token != left_token) {
++                matches = false;
++                break;
++            }
++        }
++        if (matches) return @intCast(period);
++    }
++    return null;
++}
++
++pub fn detectAnswerLoop(tokens: []const u32) ?u32 {
++    return answerCycleAt(tokens, &.{}, tokens.len);
++}
++
+ /// A stop-string check over the emitted tokens (the server's StopPolicy decodes their tail).
+ pub const StopCheck = struct {
+     ptr: *anyopaque,
+@@ -175,7 +228,9 @@ pub const Stream = struct {
+     loop_guard: bool,
+     loop_stop: bool = false,
+     loop_period: ?u32 = null,
++    answer_loop_period: ?u32 = null,
+     long_loop: long_loop.Index = .{}, // the reasoning's runs, for passages repeated verbatim (long_loop.zig)
++    answer_long_loop: long_loop.Index = .{}, // answer-phase verbatim cycle index (independent of thinking tokens)
+     chunks: []const u32,
+     message_starts: []const u32,
+     history_len: u32,
+@@ -308,6 +363,7 @@ pub const Stream = struct {
+         s.prefill_widths.deinit(gpa);
+         s.force.deinit(gpa);
+         s.long_loop.deinit(gpa);
++        s.answer_long_loop.deinit(gpa);
+         s.dropRoundState(gpa);
+     }
+ 
+@@ -365,6 +421,13 @@ pub const Stream = struct {
+         return period;
+     }
+ 
++    /// A long cycle ending at the last committed answer-phase token (indexed strictly within the answer slice).
++    fn answerLongCycle(s: *Stream, answer_emitted: []const u32) ?u32 {
++        const period = s.answer_long_loop.cycleAtMin(answer_emitted, &.{}, answer_emitted.len, long_loop.answer_long_min_repeat);
++        s.answer_long_loop.addAssumeCapacity(answer_emitted);
++        return period;
++    }
++
+     /// Tokens the reply may still add: within `max_new`, and after the think block within `answer_max` (`commit` cuts).
+     pub fn budgetLeft(s: *const Stream) i64 {
+         const left = @as(i64, s.max_new) - @as(i64, @intCast(s.emitted().len));
+@@ -460,14 +523,30 @@ pub const Stream = struct {
+         if (s.finished or tokens.len == 0) return 0;
+         try s.context.ensureUnusedCapacity(gpa, tokens.len);
+         if (rows.len > 0) try s.rows.ensureUnusedCapacity(gpa, rows.len);
+-        if (s.loop_guard and s.think_open) try s.force.ensureTotalCapacity(gpa, s.think_close.len);
+-        if (s.loop_guard and s.think_open and s.think_end >= 0 and s.loop_period == null) {
+-            var end: usize = 0;
+-            for (tokens) |t| {
+-                if (@as(i64, t) == s.think_end) break;
+-                end += 1;
++        if (s.loop_guard) {
++            var sim_think = s.think_open;
++            var sim_ans_from = s.answer_from;
++            const any_think = sim_think;
++            var max_think_len: usize = 0;
++            var max_ans_len: usize = 0;
++            const base = s.emitted().len;
++            for (tokens, 0..) |t, i| {
++                const em_len = base + i + 1;
++                if (@as(i64, t) == s.think_end) {
++                    sim_think = false;
++                    if (sim_ans_from == null) sim_ans_from = em_len;
++                    continue;
++                }
++                if (sim_think) {
++                    if (s.think_end >= 0 and s.loop_period == null) max_think_len = em_len;
++                } else if (s.answer_loop_period == null and s.force.items.len == 0) {
++                    const ans_start = sim_ans_from orelse 0;
++                    if (em_len > ans_start) max_ans_len = @max(max_ans_len, em_len - ans_start);
++                }
+             }
+-            try s.long_loop.reserve(gpa, s.emitted().len + end);
++            if (any_think) try s.force.ensureTotalCapacity(gpa, s.think_close.len);
++            if (max_think_len > 0) try s.long_loop.reserve(gpa, max_think_len);
++            if (max_ans_len > 0) try s.answer_long_loop.reserve(gpa, max_ans_len);
+         }
+         var landed: usize = 0;
+         for (tokens, 0..) |t, i| {
+@@ -485,7 +564,10 @@ pub const Stream = struct {
+             landed += 1;
+             if (@as(i64, t) == s.think_end) {
+                 s.think_open = false;
+-                if (s.answer_from == null) s.answer_from = s.emitted().len;
++                if (s.answer_from == null) {
++                    s.answer_from = s.emitted().len;
++                    s.answer_long_loop.reset();
++                }
+             }
+             if (s.grammar) |g| {
+                 if (g.finished() and !s.isEos(t)) { // the grammar's stop token ends the reply (eos ignored or not)
+@@ -494,12 +576,19 @@ pub const Stream = struct {
+                     break;
+                 }
+             }
+-            const guarded = s.loop_guard and s.think_open and s.think_end >= 0 and s.loop_period == null;
+-            const fire = if (guarded) detectLoop(s.emitted()) orelse s.longCycle() else null;
++            const think_guarded = s.loop_guard and s.think_open and s.think_end >= 0 and s.loop_period == null;
++            const think_fire = if (think_guarded) detectLoop(s.emitted()) orelse s.longCycle() else null;
++            const ans_guarded = s.loop_guard and !s.think_open and s.force.items.len == 0 and s.answer_loop_period == null and @as(i64, t) != s.think_end;
++            const ans_fire = if (ans_guarded) blk: {
++                const ans_start = s.answer_from orelse 0;
++                if (s.emitted().len <= ans_start) break :blk null;
++                const ans = s.emitted()[ans_start..];
++                break :blk detectAnswerLoop(ans) orelse s.answerLongCycle(ans);
++            } else null;
+             if (s.isEos(t) or s.stopped()) {
+                 s.finished = true;
+                 s.reason = .stop;
+-            } else if (fire) |period| {
++            } else if (think_fire) |period| {
+                 s.loop_period = period;
+                 if (s.budgetLeft() <= 0) {
+                     s.finished = true;
+@@ -513,6 +602,11 @@ pub const Stream = struct {
+                     s.force.appendSliceAssumeCapacity(s.think_close);
+                 }
+                 break;
++            } else if (ans_fire) |period| {
++                s.answer_loop_period = period;
++                s.finished = true;
++                s.reason = .stop;
++                break;
+             } else if (s.budgetLeft() <= 0) {
+                 s.finished = true;
+                 s.reason = .length;
+diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkling2/mini_backend.zig
+index 8293ad4..b30a008 100644
+--- a/zig/src/families/inkling2/mini_backend.zig
++++ b/zig/src/families/inkling2/mini_backend.zig
+@@ -127,6 +127,7 @@ const Lane = struct {
+     chunk_rows: usize = 0,
+     chunk_gen: u64 = 0,
+     bv_rounds: u64 = 0, // block-verified rounds so far: the verify's nonce
++    bv_fallback_warned: bool = false, // warn once per stream when sampling rule disables Block Verification
+ };
+ 
+ /// The positions a slot holds for a served window, in whole 1,024s, with room for a full window's last verify.
+@@ -589,6 +590,7 @@ pub const Mini = struct {
+             try x.upload(l.rule, std.mem.asBytes(&r));
+             l.sampled = true;
+             l.rule_host = r;
++            if (x.dflash != null) bv.warnIfFallback(r, &l.bv_fallback_warned);
+         }
+         s.cached = 0;
+         l.fill = x.resumeAt(s, l, p.len);
+diff --git a/zig/src/families/inkling2/mini_bv.zig b/zig/src/families/inkling2/mini_bv.zig
+index 2ce6cad..5516070 100644
+--- a/zig/src/families/inkling2/mini_bv.zig
++++ b/zig/src/families/inkling2/mini_bv.zig
+@@ -85,6 +85,31 @@ pub fn holds(r: anytype) bool {
+     return on() and (eligible(r) or (fullOn() and fullEligible(r)));
+ }
+ 
++/// Reason a sampled rule falls off Block Verification to the keyed race, or null when BV holds (or greedy / BV off).
++pub fn fallbackReason(r: anytype) ?[]const u8 {
++    if (!on()) return null;
++    if (!(r.inv_t > 0) or !std.math.isFinite(r.inv_t)) return null;
++    if (holds(r)) return null;
++    if (r.top_k > law_k) return "top_k exceeds block-verification law_k (64)";
++    if (r.top_k == 0 and r.min_log > -never) return "min_p > 0 without top_k in 1..64 disables full-vocab block verification";
++    if (r.top_k == 0 and r.top_p > 0 and r.top_p < 1) return "top_p < 1 without top_k in 1..64 disables full-vocab block verification";
++    if (!fullOn() and r.top_k == 0) return "TF_INKLING2_DFLASH2_BV_FULL=0 with top_k=0 disables full-vocab block verification";
++    return "sampling rule ineligible for block verification";
++}
++
++/// Emit a loud warning once per stream when a sampled rule would silently disable Block Verification.
++pub fn warnIfFallback(r: anytype, warned: *bool) void {
++    if (warned.*) return;
++    if (fallbackReason(r)) |why| {
++        warned.* = true;
++        std.log.warn(
++            "inkling2 dflash2: Block Verification DISABLED (falling back to slower keyed race): {s} " ++
++                "(top_k={d}, top_p={d:.4}, min_log={d:.3}). Set min_p=0 & top_p=1, or set top_k in 1..{d}.",
++            .{ why, r.top_k, r.top_p, r.min_log, law_k },
++        );
++    }
++}
++
+ /// tf_law_full_rows_at's row: word 0 full_flag | top, the max's bits, top ids, top scaled logits, the mass off the
+ /// candidates, the outside draw (law_words words a row, as tf_law_rows').
+ pub const full_flag: u32 = 0x8000_0000;
+@@ -1079,3 +1104,20 @@ test "full-vocabulary rows: tf_law_full_rows_at's words decode to the compressed
+     try testing.expect(fullLaw(&words, &ids, &probs) == null);
+     try testing.expect(fallbackSeed(1, 2, 0) != fallbackSeed(1, 2, 1) and fallbackSeed(1, 2, 0) != fallbackSeed(1, 3, 0));
+ }
++
++test "bv fallback guardrail: detects min_p / top_p without top_k in 1..64 and allows safe configs" {
++    const Rule = struct { inv_t: f32, top_p: f32, min_log: f32, top_k: u32 };
++    const neg_inf = -std.math.inf(f32);
++    try testing.expect(fallbackReason(Rule{ .inv_t = 1.0, .top_p = 1.0, .min_log = neg_inf, .top_k = 0 }) == null);
++    const r_minp = fallbackReason(Rule{ .inv_t = 1.0, .top_p = 1.0, .min_log = @log(@as(f32, 0.04)), .top_k = 0 });
++    try testing.expect(r_minp != null);
++    try testing.expect(std.mem.indexOf(u8, r_minp.?, "min_p > 0") != null);
++    try testing.expect(fallbackReason(Rule{ .inv_t = 1.0, .top_p = 1.0, .min_log = @log(@as(f32, 0.04)), .top_k = 64 }) == null);
++    const r_topp = fallbackReason(Rule{ .inv_t = 1.0, .top_p = 0.95, .min_log = neg_inf, .top_k = 0 });
++    try testing.expect(r_topp != null);
++    try testing.expect(std.mem.indexOf(u8, r_topp.?, "top_p < 1") != null);
++    try testing.expect(fallbackReason(Rule{ .inv_t = 1.0, .top_p = 0.95, .min_log = neg_inf, .top_k = 32 }) == null);
++    const r_topk = fallbackReason(Rule{ .inv_t = 1.0, .top_p = 1.0, .min_log = neg_inf, .top_k = 128 });
++    try testing.expect(r_topk != null);
++    try testing.expect(std.mem.indexOf(u8, r_topk.?, "law_k") != null);
++}
+-- 
+2.54.0 (Apple Git-157)
+
