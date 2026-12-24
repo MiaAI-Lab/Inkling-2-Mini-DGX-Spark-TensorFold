@@ -1,0 +1,1769 @@
+From ab3787fa5024f62abb815c3ff63491b326d3456c Mon Sep 17 00:00:00 2001
+From: plotarmordev <plotarmordev@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 10:02:00 +0000
+Subject: [PATCH] inkling2: opt-in suffix-copy drafts and a wider verify window
+ (TF_INKLING2_SUFFIX_DRAFT)
+
+I add a hybrid drafter that is off by default. With TF_INKLING2_SUFFIX_DRAFT=1,
+a greedy stream that repeats an exact 4-gram of its own earlier output has up
+to 31 copied tokens verified in one 32-row window, so a repeated passage is
+accepted in one round instead of drafted. A 32 KB rolling 4-gram table a
+stream finds the repeats; the suffix automaton is only built once one is
+seen. Sampled requests skip it unless TF_INKLING2_SUFFIX_SAMPLED=1.
+
+The target verifies every copied token, so a greedy reply does not change,
+and a sampled reply follows the target's distribution exactly; under block
+verification its tokens depend on the draft model's proposals, as they do
+for any draft model. With the switch off the window stays 16 rows and
+nothing is allocated; with it on the wider held-row stride costs 2.36 MB a
+stream. The per-stream held-row stride this introduces is what the Semi-AR
+drafter two patches later builds on.
+
+Switches: TF_INKLING2_SUFFIX_MAX_DRAFT (31), TF_INKLING2_SUFFIX_MIN_MATCH (16),
+TF_INKLING2_SUFFIX_WIDE_MIN_MATCH (20), TF_INKLING2_SUFFIX_WIDE_MAX_STREAMS (2),
+TF_INKLING2_SUFFIX_SPLICE_MIN (0), TF_INKLING2_SUFFIX_SAMPLED (0) and
+TF_INKLING2_SUFFIX_TRACE (0).
+---
+ zig/src/families/inkling2/inkling2.zig     |    3 +
+ zig/src/families/inkling2/mini_backend.zig |   67 +-
+ zig/src/families/inkling2/mini_dflash.zig  |  199 +++-
+ zig/src/families/inkling2/mini_model.zig   |    8 +-
+ zig/src/families/inkling2/mini_native.zig  |    6 +-
+ zig/src/families/inkling2/mini_suffix.zig  | 1115 ++++++++++++++++++++
+ 6 files changed, 1362 insertions(+), 36 deletions(-)
+ create mode 100644 zig/src/families/inkling2/mini_suffix.zig
+
+diff --git a/zig/src/families/inkling2/inkling2.zig b/zig/src/families/inkling2/inkling2.zig
+index acfd1e50e..0fe556be5 100644
+--- a/zig/src/families/inkling2/inkling2.zig
++++ b/zig/src/families/inkling2/inkling2.zig
+@@ -17,6 +17,8 @@ pub const mini_vision = @import("mini_vision.zig");
+ pub const mini_dspark = @import("mini_dspark.zig");
+ pub const mini_dflash = @import("mini_dflash.zig");
+ pub const mini_dflash_b16 = @import("mini_dflash_b16.zig");
++/// Per-stream Suffix Automaton context-copy & splice hybrid drafter (TF_INKLING2_SUFFIX_DRAFT).
++pub const mini_suffix = @import("mini_suffix.zig");
+ /// Block verification of DFlash2's sampled drafts (TF_INKLING2_DFLASH2_BV).
+ pub const mini_bv = @import("mini_bv.zig");
+ /// The float64 reference the CUDA forward's greedy tokens are checked against.
+@@ -39,6 +41,7 @@ test {
+     _ = mini_dspark;
+     _ = mini_dflash;
+     _ = mini_dflash_b16;
++    _ = mini_suffix;
+     _ = mini_bv;
+     _ = mini_backend;
+     _ = mini_snap;
+diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkling2/mini_backend.zig
+index de7c3f295..28e86cbcd 100644
+--- a/zig/src/families/inkling2/mini_backend.zig
++++ b/zig/src/families/inkling2/mini_backend.zig
+@@ -10,6 +10,7 @@ const ops = @import("ops.zig");
+ const snap = @import("mini_snap.zig");
+ const mini_vision = @import("mini_vision.zig");
+ const dflash = @import("mini_dflash.zig");
++const suffix_mod = @import("mini_suffix.zig");
+ const bv = @import("mini_bv.zig");
+ 
+ const be = lanes.backend;
+@@ -21,8 +22,13 @@ pub const prompt_rows = mm.prompt_rows;
+ pub const round_rows = mm.round_rows;
+ /// Drawn tokens a handle names (a ring; read before the round loop could wrap it).
+ const ring = 1024;
+-/// The widest window a stream verifies: up to 16 rows (the pending row and up to 15 drafts for adaptive b16 DFlash2).
++/// The widest window a stream verifies: up to 32 rows (1 pending + up to 31 copy-only suffix drafts, or 16 rows for b16 DFlash2).
+ pub const verify_rows = mm.window_rows;
++
++/// Active per-stream verify row cap: 16 when wide suffix copy is disabled (`TF_INKLING2_SUFFIX_DRAFT=0` or `MAX_DRAFT<=15`), 32 when enabled.
++pub fn activeVerifyRows() usize {
++    return if (suffix_mod.wideRequested()) verify_rows else mm.base_window_rows;
++}
+ /// The taps a drafter may name: DSpark's, in its order.
+ pub const taps_wanted = [_]u32{ 5, 23, 41, 48 };
+ 
+@@ -130,9 +136,13 @@ const Lane = struct {
+ };
+ 
+ /// The positions a slot holds for a served window, in whole 1,024s, with room for a full window's last verify.
+-pub fn capacity(window: usize) !usize {
++pub fn capacityFor(window: usize, vrows: usize) !usize {
+     if (window == 0) return error.BadContext;
+-    return (try std.math.add(usize, window, 1023 + verify_rows)) / 1024 * 1024;
++    return (try std.math.add(usize, window, 1023 + vrows)) / 1024 * 1024;
++}
++
++pub fn capacity(window: usize) !usize {
++    return capacityFor(window, activeVerifyRows());
+ }
+ 
+ /// A prompt and its reply fit `physical` positions.
+@@ -175,12 +185,17 @@ pub const Mini = struct {
+     bits_words: usize, // u32 a row's bits hold: the grammar's padded vocabulary (vocab_size), exactly
+     guard: cuda.DeviceBuffer, // a sampled grammar round's masked argmax a row (0xFFFFFFFF: nothing usable)
+     next: u64 = 0,
+-    held: ?cuda.DeviceBuffer = null, // every slot's own tapped rows, verify_rows a slot (once prepare_features)
++    held_stride: usize = mm.base_window_rows, // rows per slot in `held` (16 when wide suffix is off, 32 when wide suffix copy is enabled)
++    held: ?cuda.DeviceBuffer = null, // every slot's own tapped rows, held_stride a slot (once prepare_features)
+     vision: ?*mini_vision.Images = null,
+     dflash: ?*dflash.Drafter = null, // the DFlash2 drafter whose sampled drafts block verification reads
+     law: ?cuda.DeviceBuffer = null, // tf_law_rows' kept target laws, a round's rows (once a DFlash2 drafter attaches)
+     bv_stat: BvStats = .{}, // TF_INKLING2_DFLASH2_BV_STATS
+ 
++    pub fn verifyCap(x: *const Mini) usize {
++        return x.held_stride;
++    }
++
+     fn vocab(x: *const Mini) usize {
+         return x.m.c.unpadded_vocab;
+     }
+@@ -222,7 +237,7 @@ pub const Mini = struct {
+             b.* = try cuda.DeviceBuffer.alloc(d, if (i % 2 == 0) v * 4 else @sizeOf(cuda.sample.Rule));
+             made += 1;
+         }
+-        return .{ .gpa = gpa, .d = d, .m = m, .k = k, .x = x, .s = s, .image_token = image_token, .free = free, .logits16 = logits16, .tok = tok, .meta = meta, .tail = tail, .bits = bits, .bits_words = bw, .guard = guard, .slot_bufs = bufs };
++        return .{ .gpa = gpa, .d = d, .m = m, .k = k, .x = x, .s = s, .image_token = image_token, .free = free, .logits16 = logits16, .tok = tok, .meta = meta, .tail = tail, .bits = bits, .bits_words = bw, .guard = guard, .slot_bufs = bufs, .held_stride = activeVerifyRows() };
+     }
+ 
+     pub fn deinit(x: *Mini) void {
+@@ -254,7 +269,7 @@ pub const Mini = struct {
+         const copies = copyDrafts();
+         const sc: []const lanes.config.Cost = if (!sharedCostsOn()) &.{} else if (pricingV2On()) &shared_costs_v2 else if (repriceOn()) &shared_costs else &shared_costs_old;
+         const wc: []const lanes.config.Cost = if (loneCostsOn()) &lone_costs else &.{};
+-        return .{ .copy_drafts = copies, .exact_width = verify_rows, .gpu_tokens = false, .mtp = false, .speculate = false, .hidden_rows = true, .plain_share = true, .batch_rows = round_rows, .max_streams = @intCast(@min(x.m.slots, round_rows)), .shared_costs = sc, .window_costs = wc, .window_costs_lone = true };
++        return .{ .copy_drafts = copies, .exact_width = @intCast(x.verifyCap()), .gpu_tokens = false, .mtp = false, .speculate = false, .hidden_rows = true, .plain_share = true, .batch_rows = round_rows, .max_streams = @intCast(@min(x.m.slots, round_rows)), .shared_costs = sc, .window_costs = wc, .window_costs_lone = true };
+     }
+ 
+     /// A shared verify round's ms by total rows on one GB10 (TF_INKLING2_VERIFY_TRACE=1, 2026-11-26, FP8 attention,
+@@ -297,11 +312,12 @@ pub const Mini = struct {
+         return v[0] != '0';
+     }
+ 
+-    /// A lone stream's verify round ms by rows on one GB10 (extended to 16 rows for adaptive b16 DFlash2).
++    /// A lone stream's verify round ms by rows on one GB10 (extended to 32 rows for wide copy-only suffix verify).
+     const lone_costs = [_]lanes.config.Cost{
+         .{ .width = 1, .ms = 23.3 },  .{ .width = 2, .ms = 29.9 },  .{ .width = 3, .ms = 35.6 },  .{ .width = 4, .ms = 38.4 },
+         .{ .width = 5, .ms = 42.6 },  .{ .width = 6, .ms = 46.1 },  .{ .width = 7, .ms = 48.5 },  .{ .width = 8, .ms = 51.2 },
+         .{ .width = 10, .ms = 55.6 }, .{ .width = 12, .ms = 59.5 }, .{ .width = 14, .ms = 65.1 }, .{ .width = 16, .ms = 70.7 },
++        .{ .width = 20, .ms = 79.4 }, .{ .width = 24, .ms = 87.0 }, .{ .width = 28, .ms = 94.5 }, .{ .width = 32, .ms = 100.5 },
+     };
+ 
+     const lone_costs_old = [_]lanes.config.Cost{
+@@ -483,15 +499,17 @@ pub const Mini = struct {
+     /// The window's row tokens by block verification: `picks` holds the keyed race's on entry (kept if a row's law
+     /// did not export), the walk's tokens on return.
+     fn blockVerify(x: *Mini, w: be.Window, l: *Lane, laws: dflash.Drafter.Laws, at: usize, picks: []u32, law_base: u64) !void {
++        const bv_rows = bv.max_drafts + 1;
+         const n = picks.len;
++        if (n == 0 or n > bv_rows) return;
+         const g = n - 1;
+-        var words: [verify_rows * bv.law_words]u32 = undefined;
++        var words: [bv_rows * bv.law_words]u32 = undefined;
+         try cuda.memory.download(x.d, law_base + at * bv.law_words * 4, std.mem.sliceAsBytes(words[0 .. n * bv.law_words]));
+-        var pp: [verify_rows][bv.law_k]f64 = undefined;
+-        var qp: [verify_rows][bv.top]f64 = undefined;
+-        var fid: [verify_rows][bv.top + 1]u32 = undefined;
+-        var p: [verify_rows]bv.Law = undefined;
+-        var q: [verify_rows]bv.Law = undefined;
++        var pp: [bv_rows][bv.law_k]f64 = undefined;
++        var qp: [bv_rows][bv.top]f64 = undefined;
++        var fid: [bv_rows][bv.top + 1]u32 = undefined;
++        var p: [bv_rows]bv.Law = undefined;
++        var q: [bv_rows]bv.Law = undefined;
+         for (0..n) |i| {
+             const row = words[i * bv.law_words ..][0..bv.law_words];
+             if (row[0] & bv.full_flag != 0) {
+@@ -511,7 +529,7 @@ pub const Mini = struct {
+         }
+         // the ids rows live in `words`; Law slices above point into it, so the walk runs before it goes out of scope
+         var scratch: [bv.law_k]f64 = undefined;
+-        var emitted: [verify_rows]u32 = undefined;
++        var emitted: [bv_rows]u32 = undefined;
+         const st = &x.bv_stat;
+         if (bv.stats()) {
+             const e = bv.expected(p[0..n], q[0..g], w.tokens);
+@@ -529,7 +547,7 @@ pub const Mini = struct {
+         if (laws.keyed) {
+             // statistics only: the keyed race's tokens stay; a BV walk on the same rows under a stats-only nonce
+             st.kept += bv.committed(w.tokens, picks, &emitted) - 1;
+-            var sim: [verify_rows]u32 = undefined;
++            var sim: [bv_rows]u32 = undefined;
+             @memcpy(sim[0..n], picks);
+             var r: bv.Keyed = .{ .seed = l.rule_host.seed ^ 0x5157_4154_5354_4154, .nonce = (w.positions[0] << 16) ^ l.bv_rounds };
+             l.bv_rounds += 1;
+@@ -555,6 +573,7 @@ pub const Mini = struct {
+     /// Attach the DFlash2 drafter whose sampled drafts block verification reads (and its laws' buffer).
+     pub fn attachDFlash(x: *Mini, d: *dflash.Drafter) !void {
+         if (x.law == null) x.law = try cuda.DeviceBuffer.alloc(x.d, round_rows * bv.law_words * 4);
++        d.suffix_cfg.max_draft = @min(d.suffix_cfg.max_draft, @as(u32, @intCast(x.held_stride - 1)));
+         x.dflash = d;
+     }
+ 
+@@ -813,7 +832,7 @@ pub const Mini = struct {
+             if (w.masks.len != 0) _ = try x.maskWords(w.masks, w.rows());
+             masked = masked or w.masks.len != 0;
+             const l = x.lanes.getPtr(w.stream) orelse return error.UnknownStream;
+-            if (w.rows() > verify_rows) return error.WindowTooWide;
++            if (w.rows() > x.verifyCap()) return error.WindowTooWide;
+             l.base = l.len;
+             l.rows.clearRetainingCapacity();
+             try l.rows.append(x.gpa, w.pending);
+@@ -928,10 +947,10 @@ pub const Mini = struct {
+ 
+     /// Rows [row, row + n) of the last forward's taps as the slot's own rows at positions [at, at + n).
+     fn holdRows(x: *Mini, l: *Lane, row: usize, at: u64, n: usize) !void {
+-        if (n > verify_rows) return error.WindowTooWide;
++        if (n > x.held_stride) return error.WindowTooWide;
+         const rb = x.m.tapRowBytes();
+         const h = x.held orelse return error.UnpreparedInkling2Taps;
+-        try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(h.ptr + l.slot * verify_rows * rb, x.m.taps + row * rb, n * rb, x.s.handle), "cuMemcpyDtoDAsync");
++        try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(h.ptr + l.slot * x.held_stride * rb, x.m.taps + row * rb, n * rb, x.s.handle), "cuMemcpyDtoDAsync");
+         l.held_at = at;
+         l.held_rows = n;
+     }
+@@ -946,7 +965,7 @@ pub const Mini = struct {
+         const x = self(ptr);
+         try validTaps(taps);
+         if (x.lanes.count() != 0) return error.TapsAfterStreams;
+-        if (x.held == null) x.held = try cuda.DeviceBuffer.alloc(x.d, x.m.slots * verify_rows * x.m.tapRowBytes());
++        if (x.held == null) x.held = try cuda.DeviceBuffer.alloc(x.d, x.m.slots * x.held_stride * x.m.tapRowBytes());
+         x.m.dropGraphs();
+         x.m.taps_on = true;
+     }
+@@ -963,7 +982,7 @@ pub const Mini = struct {
+         if (count == 0) return f;
+         if (start >= l.held_at and start + count <= l.held_at + l.held_rows) {
+             var out = f;
+-            out.buffer = x.held.?.ptr + l.slot * verify_rows * rb;
++            out.buffer = x.held.?.ptr + l.slot * x.held_stride * rb;
+             out.offset = (start - l.held_at) * rb;
+             return out;
+         }
+@@ -1011,8 +1030,12 @@ pub const Mini = struct {
+ };
+ 
+ test "a slot holds the window in whole 1,024s; a reply past it does not fit" {
+-    try std.testing.expectEqual(@as(usize, 33792), try capacity(32768));
+-    try std.testing.expectEqual(@as(usize, 1024), try capacity(1000));
++    try std.testing.expectEqual(@as(usize, 33792), try capacityFor(32768, 16));
++    try std.testing.expectEqual(@as(usize, 1024), try capacityFor(1000, 16));
++    try std.testing.expectEqual(@as(usize, 33792), try capacityFor(32768, 32));
++    try std.testing.expectEqual(@as(usize, 41984), try capacityFor(40960, 32));
++    try std.testing.expectEqual(@as(usize, 1024), try capacityFor(992, 32));
++    try std.testing.expectEqual(@as(usize, 2048), try capacityFor(1000, 32));
+     try std.testing.expectError(error.BadContext, capacity(0));
+     try std.testing.expect(fits(32768, 30000, 2768));
+     try std.testing.expect(!fits(32768, 30000, 2769));
+diff --git a/zig/src/families/inkling2/mini_dflash.zig b/zig/src/families/inkling2/mini_dflash.zig
+index c8fcd1338..d3abda533 100644
+--- a/zig/src/families/inkling2/mini_dflash.zig
++++ b/zig/src/families/inkling2/mini_dflash.zig
+@@ -15,6 +15,7 @@ const ops = @import("ops.zig");
+ const hotvocab = @import("mini_hotvocab.zig");
+ const bv = @import("mini_bv.zig");
+ const b16 = @import("mini_dflash_b16.zig");
++const suffix_mod = @import("mini_suffix.zig");
+ 
+ const dr = lanes.drafter;
+ const Stream = lanes.Stream;
+@@ -271,8 +272,18 @@ const LaneState = struct {
+     holds: u64 = 0, // holds so far: block verification's draft nonce
+     bv: bool = false, // the last hold drew its drafts for block verification (own noise, laws in the walk)
+     bv_stats: bool = false, // with bv: the drafts are the keyed race's (laws exported for statistics only)
++    sampled: bool = false, // whether the stream sampled on its last hold
++    suffix: suffix_mod.StreamState = .{}, // per-stream bounded Suffix Automaton + adaptive rate tracker
++    suffix_synced: bool = false, // suffix automaton was synchronized cleanly for the current hold
++    suffix_hit: bool = false, // last hold served by host suffix-automaton override (0 GPU draft pass)
++    suffix_wide: bool = false, // last suffix override exceeded DFlash2 block depth (up to 31 drafts, delivered via treeFn)
++    suffix_spliced: bool = false, // last hold spliced a suffix continuation onto DFlash2's greedy prefix
++    suffix_splice_at: usize = 0,
++    suffix_tokens: [suffix_mod.max_draft_cap]u32 = @splat(0),
++    suffix_chances: [suffix_mod.max_draft_cap]f64 = @splat(0),
+ 
+     fn draft(l: *const LaneState, i: usize) u32 {
++        if (l.suffix_hit or l.suffix_spliced) return l.suffix_tokens[i];
+         return l.walk[1 + i];
+     }
+ 
+@@ -358,6 +369,13 @@ pub const Drafter = struct {
+     block_cap: usize = block,
+     b16_max_streams: usize = 0,
+     max_rows_alloc: usize = max_rows,
++    suffix_cfg: suffix_mod.Config = .{},
++    suffix_override_hits: u64 = 0,
++    suffix_wide_hits: u64 = 0,
++    suffix_sam_builds: u64 = 0,
++    suffix_splice_hits: u64 = 0,
++    suffix_gpu_skips: u64 = 0,
++    suffix_rounds_total: u64 = 0,
+ 
+     pub fn depthCap(x: *const Drafter) u32 {
+         return @intCast(x.block_cap - 1);
+@@ -468,6 +486,7 @@ pub const Drafter = struct {
+         x.confidence_floor = if (x.chances) b16.resolveConfidenceFloor(env_conf) else null;
+         x.vcap = x.chances and vcapOn();
+         x.chances_shared = chancesSharedOn() or x.vcap or (x.chances and x.confidence_floor != null);
++        x.suffix_cfg = suffix_mod.Config.fromEnv(@intCast(mm.window_rows - 1));
+         try x.scratch();
+         try x.s.synchronize();
+         return x;
+@@ -774,6 +793,8 @@ pub const Drafter = struct {
+             e.deinit();
+             g.* = null;
+         };
++        var lit = x.lanes.valueIterator();
++        while (lit.next()) |l| l.suffix.deinit(x.gpa);
+         x.lanes.deinit(x.gpa);
+         for (x.slot_bufs.items) |*b| b.free();
+         x.slot_bufs.deinit(x.gpa);
+@@ -811,7 +832,7 @@ pub const Drafter = struct {
+     }
+ 
+     pub fn drafter(x: *Drafter) dr.Drafter {
+-        return .{ .kind = "DFlash2", .ptr = x, .vtable = &.{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn, .chances = chancesFn } };
++        return .{ .kind = "DFlash2", .ptr = x, .vtable = &.{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn, .tree = treeFn, .chances = chancesFn } };
+     }
+ 
+     fn self(ptr: *anyopaque) *Drafter {
+@@ -860,7 +881,11 @@ pub const Drafter = struct {
+ 
+     fn releaseFn(ptr: *anyopaque, s: *Stream) void {
+         const x = self(ptr);
+-        if (x.lanes.fetchRemove(s)) |e| x.slots.items[e.value.slot].used = false;
++        if (x.lanes.fetchRemove(s)) |entry| {
++            var l = entry.value;
++            l.suffix.deinit(x.gpa);
++            x.slots.items[l.slot].used = false;
++        }
+     }
+ 
+     /// The stream's last walk on the host (one sync per round, then a small read).
+@@ -873,8 +898,29 @@ pub const Drafter = struct {
+         const blk: usize = l.block_used;
+         const words: usize = if (l.bv) walkWords(blk) else 2 * blk;
+         try cuda.memory.download(x.d, x.slots.items[l.slot].walk, std.mem.sliceAsBytes(l.walk[0..words]));
+-        for (0..l.held) |i| if (l.draft(i) >= x.vocab) return error.DraftNonfinite;
++        for (0..l.held) |i| if (l.walk[1 + i] >= x.vocab) return error.DraftNonfinite;
+         l.fetched = true;
++        x.maybeSplice(l);
++    }
++
++    fn maybeSplice(x: *Drafter, l: *LaneState) void {
++        // Mode 2 Hybrid Splice (greedy only, VCAP chances active & synced): splice a strong suffix match onto DFlash2's tail.
++        const trim_ok = x.chances and (x.lanes.count() <= 1 or x.chances_shared);
++        if (x.suffix_cfg.enabled and x.suffix_cfg.splice_min > 0 and trim_ok and l.suffix_synced and !l.suffix_hit and !l.sampled and !l.bv and l.held >= 3 and l.held <= max_depth) {
++            var df_chances: [max_depth]f64 = undefined;
++            var run: f64 = 1.0;
++            const use_fine = b16.useFineLandingForBlock(x.fine_landing_on, l.block_used);
++            for (0..l.held) |i| {
++                const own = l.own(i);
++                run *= if (use_fine) x.fine_landing.chance(false, own) else x.landing.chance(false, own);
++                df_chances[i] = run;
++            }
++            if (l.suffix.trySplice(x.suffix_cfg, l.walk[1 .. 1 + l.held], df_chances[0..l.held], x.vocab, &l.suffix_tokens, &l.suffix_chances)) |splice_at| {
++                l.suffix_spliced = true;
++                l.suffix_splice_at = splice_at;
++                x.suffix_splice_hits += 1;
++            }
++        }
+     }
+ 
+     fn heldFn(ptr: *anyopaque, streams: []const *Stream, out: []const []u32) anyerror!void {
+@@ -887,6 +933,16 @@ pub const Drafter = struct {
+         }
+     }
+ 
++    /// Wide copy-only suffix override (`16..31` drafts, `32` verify rows) delivered as a host chain
++    /// (`parents = null`); returns `null` on standard DFlash2 or `<= 15`-draft rounds for zero overhead.
++    fn treeFn(ptr: *anyopaque, s: *Stream, gpa: std.mem.Allocator) anyerror!?lanes.stream.Held {
++        const x = self(ptr);
++        const l = x.lanes.getPtr(s) orelse return null;
++        if (!l.suffix_hit or !l.suffix_wide or l.held == 0) return null;
++        const toks = try gpa.dupe(u32, l.suffix_tokens[0..l.held]);
++        return .{ .count = l.held, .tokens = toks, .parents = null };
++    }
++
+     /// Each held draft's chance of landing, its predecessors' included: the selector's own probability, calibrated by
+     /// the drafts that landed (lanes' Landing table, by log-chance). A stream alone only (chances_shared: always).
+     fn chancesFn(ptr: *anyopaque, s: *Stream, out: []f64) anyerror!bool {
+@@ -897,6 +953,10 @@ pub const Drafter = struct {
+         if (x.lanes.count() > 1 and !x.chances_shared) return false;
+         if (out.len == 0) return true;
+         try x.fetch(l);
++        if (l.suffix_hit or l.suffix_spliced) {
++            @memcpy(out, l.suffix_chances[0..out.len]);
++            return true;
++        }
+         var run: f64 = 1;
+         const sampled = s.sampling != null;
+         const use_fine = b16.useFineLandingForBlock(x.fine_landing_on, l.block_used);
+@@ -914,19 +974,46 @@ pub const Drafter = struct {
+     pub const Laws = struct { drafts: []const u32, rows: []const u32, keyed: bool };
+     pub fn laws(x: *Drafter, s: *const Stream, position: u64) ?Laws {
+         const l = x.lanes.getPtr(@constCast(s)) orelse return null;
+-        if (!l.bv or !l.fetched or l.held == 0 or l.anchor + 1 != position) return null;
++        if (!l.bv or l.suffix_hit or l.suffix_spliced or !l.fetched or l.held == 0 or l.anchor + 1 != position) return null;
+         const off = 2 * @as(usize, l.block_used);
+         return .{ .drafts = l.walk[1 .. 1 + l.held], .rows = l.walk[off..][0 .. l.held * 2 * top], .keyed = l.bv_stats };
+     }
+ 
+     /// The rows a verify kept (the pending row and the drafts that landed) and the target's token after the last:
+     /// each kept draft landed, the next one landed iff the target's token is it.
+-    fn observe(x: *Drafter, l: *const LaneState, item: dr.Absorb) void {
++    fn observe(x: *Drafter, l: *LaneState, item: dr.Absorb) void {
+         if (!l.fetched or l.held == 0 or item.start != l.anchor or item.prompt) return;
+         const rows: usize = @intCast(item.features.rows);
+         if (rows == 0) return;
+         const kept = @min(rows - 1, l.held);
++        if (l.suffix_hit) {
++            const broke = kept < l.held and item.follow.len > kept and item.follow[kept] != l.draft(kept);
++            l.suffix.tracker.observe(kept, broke);
++            return;
++        }
+         const sampled = item.stream.sampling != null;
++        if (l.suffix_spliced) {
++            const df_limit = @min(l.suffix_splice_at, l.held);
++            const df_kept = @min(kept, df_limit);
++            if (x.chances) {
++                for (0..df_kept) |i| x.landing.observe(sampled, l.own(i), true);
++                if (kept < df_limit and item.follow.len > kept) x.landing.observe(sampled, l.own(kept), item.follow[kept] == l.walk[1 + kept]);
++                if (x.fine_landing_on) {
++                    for (0..df_kept) |i| x.fine_landing.observe(sampled, l.own(i), true);
++                    if (kept < df_limit and item.follow.len > kept) x.fine_landing.observe(sampled, l.own(kept), item.follow[kept] == l.walk[1 + kept]);
++                }
++            }
++            if (kept >= df_limit) {
++                const suf_kept = kept - df_limit;
++                const broke = kept < l.held and item.follow.len > kept and item.follow[kept] != l.draft(kept);
++                l.suffix.tracker.observe(suf_kept, broke);
++            } else {
++                l.suffix.tracker.noteNonSuffixRound();
++            }
++            return;
++        }
++        l.suffix.tracker.noteNonSuffixRound();
++        if (!x.chances) return;
+         for (0..kept) |i| x.landing.observe(sampled, l.own(i), true);
+         if (kept < l.held and item.follow.len > kept) x.landing.observe(sampled, l.own(kept), item.follow[kept] == l.draft(kept));
+         if (x.fine_landing_on) {
+@@ -1013,7 +1100,7 @@ pub const Drafter = struct {
+                 const l = x.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
+                 const f = item.features;
+                 if (f.rows == 0) continue;
+-                if (x.chances) x.observe(l, item);
++                if (x.chances or x.suffix_cfg.enabled) x.observe(l, item);
+                 if (item.start > l.end or l.end == 0) l.from = item.start;
+                 const sl = &x.slots.items[l.slot];
+                 const n: usize = f.rows;
+@@ -1026,6 +1113,10 @@ pub const Drafter = struct {
+                 l.end = item.start + f.rows;
+                 l.held = 0;
+                 l.fetched = false;
++                l.suffix_synced = false;
++                l.suffix_hit = false;
++                l.suffix_wide = false;
++                l.suffix_spliced = false;
+             }
+             if (off > 0) {
+                 try cuda.copy_source.enqueue(x.d, x.cat_pos, std.mem.sliceAsBytes(pos_h[0..off]), x.s);
+@@ -1042,7 +1133,7 @@ pub const Drafter = struct {
+             if (f.space != .device or f.dtype != .bf16 or f.row_bytes != row_bytes) return error.DraftFeaturesUnsupported;
+             if (item.rows != null) return error.TreesNotBuilt;
+             if (f.rows == 0) continue;
+-            if (x.chances) x.observe(l, item);
++            if (x.chances or x.suffix_cfg.enabled) x.observe(l, item);
+             if (item.prompt and promptTrimOn()) {
+                 any_prompt = true;
+                 const plen = item.stream.prompt().len;
+@@ -1053,6 +1144,10 @@ pub const Drafter = struct {
+                     l.end = item_end;
+                     l.held = 0;
+                     l.fetched = false;
++                    l.suffix_synced = false;
++                    l.suffix_hit = false;
++                    l.suffix_wide = false;
++                    l.suffix_spliced = false;
+                     continue;
+                 }
+                 const want_start = @max(item.start, live_from);
+@@ -1065,6 +1160,10 @@ pub const Drafter = struct {
+                 l.end = item_end;
+                 l.held = 0;
+                 l.fetched = false;
++                l.suffix_synced = false;
++                l.suffix_hit = false;
++                l.suffix_wide = false;
++                l.suffix_spliced = false;
+                 continue;
+             }
+             if (item.start > l.end or l.end == 0) l.from = item.start; // a gap (a resumed prompt): attend from here
+@@ -1078,6 +1177,9 @@ pub const Drafter = struct {
+             l.end = item.start + f.rows; // rows past a rewound end are rewritten in place
+             l.held = 0;
+             l.fetched = false;
++            l.suffix_synced = false;
++            l.suffix_hit = false;
++            l.suffix_spliced = false;
+         }
+         if (trace and traced_rows > 0) try traceAbsorb(x, items.len, traced_rows, any_prompt, t0);
+     }
+@@ -1222,8 +1324,89 @@ pub const Drafter = struct {
+     }
+ 
+     fn holdInner(x: *Drafter, items: []const dr.Hold) !void {
++        if (!x.suffix_cfg.enabled) {
++            var i: usize = 0;
++            while (i < items.len) : (i += max_batch) try x.holdBatch(items[i..@min(items.len, i + max_batch)]);
++            return;
++        }
+         var i: usize = 0;
+-        while (i < items.len) : (i += max_batch) try x.holdBatch(items[i..@min(items.len, i + max_batch)]);
++        while (i < items.len) : (i += max_batch) {
++            const chunk = items[i..@min(items.len, i + max_batch)];
++            var gpu_buf: [max_batch]dr.Hold = undefined;
++            var gpu_n: usize = 0;
++            const d_cap = x.depthCap();
++            const active_lanes = x.lanes.count();
++            const trim_ok = x.chances and (active_lanes <= 1 or x.chances_shared);
++            const wide_lane_ok = trim_ok and x.suffix_cfg.wideEnabled() and active_lanes <= x.suffix_cfg.wide_max_streams;
++            for (chunk) |item| {
++                const l = x.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
++                if (item.lanes != null) return error.TreesNotBuilt;
++                if (item.depth == 0 or item.position == 0) return error.DraftDepth;
++                const anchor = item.position - 1;
++                if (l.end != anchor) return error.DraftContextGap;
++                l.sampled = item.sampling != null;
++                l.suffix_synced = false;
++                l.suffix_hit = false;
++                l.suffix_wide = false;
++                l.suffix_spliced = false;
++                x.suffix_rounds_total += 1;
++                // Sampled fast-path: skip all host 4-gram/SAM work when allow_sampled is off (0.00 ms on t>0!).
++                if (l.sampled and !x.suffix_cfg.allow_sampled) {
++                    gpu_buf[gpu_n] = item;
++                    gpu_n += 1;
++                    continue;
++                }
++                const tokens_match_pending = item.tokens.len == item.position and item.tokens.len > 0 and item.tokens[item.tokens.len - 1] == item.pending;
++                // Defer initial 4-gram/SAM work past open.zig's pre-TTFT first hold (item.tokens.len + 1 == item.position)
++                // so 4k/32k cold prefill TTFT incurs 0.00 ms CPU overhead; round 1+ runs O(1) 4-gram lazy trigger.
++                if (tokens_match_pending) {
++                    const was_active = l.suffix.sam_active;
++                    l.suffix_synced = try l.suffix.syncLazy(x.gpa, x.suffix_cfg, item.tokens, null);
++                    if (!was_active and l.suffix.sam_active) x.suffix_sam_builds += 1;
++                }
++                const base_held: usize = @min(item.depth, d_cap);
++                var wide_cap: usize = 0;
++                if (wide_lane_ok and !l.sampled and x.suffix_cfg.max_draft > base_held) {
++                    const room_stream: usize = @intCast(@max(@as(i64, 0), item.stream.draftRoom() - 1));
++                    const pos_usize: usize = @intCast(item.position);
++                    const room_ctx: usize = if (x.context > pos_usize) x.context - pos_usize else 0;
++                    wide_cap = @min(@as(usize, x.suffix_cfg.max_draft), @min(room_stream, room_ctx));
++                }
++                const ov = if (l.suffix_synced) l.suffix.tryOverride(
++                    x.suffix_cfg,
++                    item.pending,
++                    base_held,
++                    wide_cap,
++                    l.sampled,
++                    trim_ok,
++                    x.vocab,
++                    &l.suffix_tokens,
++                    &l.suffix_chances,
++                ) else suffix_mod.OverrideResult{};
++                if (ov.valid > 0) {
++                    l.anchor = anchor;
++                    l.held = @intCast(if (ov.wide) ov.valid else base_held);
++                    l.fetched = true;
++                    l.bv = false;
++                    l.bv_stats = false;
++                    l.suffix_hit = true;
++                    l.suffix_wide = ov.wide;
++                    x.suffix_override_hits += 1;
++                    if (ov.wide) x.suffix_wide_hits += 1;
++                } else {
++                    gpu_buf[gpu_n] = item;
++                    gpu_n += 1;
++                }
++            }
++            if (gpu_n > 0) {
++                try x.holdBatch(gpu_buf[0..gpu_n]);
++            } else {
++                x.suffix_gpu_skips += 1;
++            }
++            if (x.suffix_cfg.trace and x.suffix_rounds_total % 200 == 0) {
++                std.log.info("dflash2 suffix: rounds={d} sam_builds={d} override_hits={d} wide_hits={d} splice_hits={d} full_gpu_skips={d}", .{ x.suffix_rounds_total, x.suffix_sam_builds, x.suffix_override_hits, x.suffix_wide_hits, x.suffix_splice_hits, x.suffix_gpu_skips });
++            }
++        }
+     }
+ 
+     fn holdBatch(x: *Drafter, items: []const dr.Hold) !void {
+diff --git a/zig/src/families/inkling2/mini_model.zig b/zig/src/families/inkling2/mini_model.zig
+index 4ac2d801f..0d6b374e1 100644
+--- a/zig/src/families/inkling2/mini_model.zig
++++ b/zig/src/families/inkling2/mini_model.zig
+@@ -31,11 +31,13 @@ const WideGraph = struct {
+     key: WideGraphKey,
+     exec: cuda.graph.Exec,
+ };
+-const wide_graph_cap = 64;
++const wide_graph_cap = 128;
+ /// Decode rows a forward takes over every stream.
+ pub const round_rows = 64;
+-/// The widest window one stream verifies in a decode forward.
+-pub const window_rows = 16;
++/// Baseline widest window one stream verifies when wide suffix copy is off (adaptive b16 DFlash2: 1 pending + 15 drafts).
++pub const base_window_rows = 16;
++/// The widest window one stream verifies in a decode forward (up to 32 rows for copy-only suffix verify, within round_rows=64).
++pub const window_rows = 32;
+ /// Conv sites a visit keeps state for: the key and value convs, after attention, after the MLP.
+ pub const Site = enum { k, v, attn, mlp };
+ /// The visits whose input state a drafter reads (DSpark's taps 5, 23, 41), then the final normed row (tap 48).
+diff --git a/zig/src/families/inkling2/mini_native.zig b/zig/src/families/inkling2/mini_native.zig
+index cd3c3d71c..d635793ba 100644
+--- a/zig/src/families/inkling2/mini_native.zig
++++ b/zig/src/families/inkling2/mini_native.zig
+@@ -112,7 +112,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     return .{
+         .backend = own.b.backend(),
+         .facts = own.b.facts(),
+-        .rows = be.verify_rows,
++        .rows = @intCast(own.b.verifyCap()),
+         .stream_bytes = own.m.streamBytes(),
+         .free_streams = @intCast(n),
+         .ctx = own,
+@@ -134,9 +134,9 @@ pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []con
+         try own.b.attachDFlash(d);
+         const ch_label = if (!d.chances) "off" else if (d.chances_shared) "all streams" else "lone streams";
+         if (d.block_cap == dflash.max_block) {
+-            std.log.info("Inkling 2 Mini DFlash2: adaptive {d}/{d} drafts a block (b16 <= {d} streams, fine_cal={}, vcap={}, bv={s}) from {s} (Apache-2.0), {s} head, chances {s}, {d:.2} GB fixed, {d:.2} MB a stream", .{ d.depthCap(), dflash.depth, d.b16_max_streams, d.fine_landing_on, d.vcap, if (@import("mini_bv.zig").on()) "on" else "off", dir, if (d.head) |h| (if (h.mode == .fp4) "nvfp4" else "fp8") else "bf16", ch_label, @as(f64, @floatFromInt(d.fixedBytes())) / 1e9, @as(f64, @floatFromInt(dflash.laneBytes())) / 1e6 });
++            std.log.info("Inkling 2 Mini DFlash2: adaptive {d}/{d} drafts a block (b16 <= {d} streams, fine_cal={}, vcap={}, bv={s}, suffix={s}[min={d},max={d},wide_min={d},wide_c<={d},splice={d}]) from {s} (Apache-2.0), {s} head, chances {s}, {d:.2} GB fixed, {d:.2} MB a stream", .{ d.depthCap(), dflash.depth, d.b16_max_streams, d.fine_landing_on, d.vcap, if (@import("mini_bv.zig").on()) "on" else "off", if (d.suffix_cfg.enabled) "on" else "off", d.suffix_cfg.min_match, d.suffix_cfg.max_draft, d.suffix_cfg.wide_min_match, d.suffix_cfg.wide_max_streams, d.suffix_cfg.splice_min, dir, if (d.head) |h| (if (h.mode == .fp4) "nvfp4" else "fp8") else "bf16", ch_label, @as(f64, @floatFromInt(d.fixedBytes())) / 1e9, @as(f64, @floatFromInt(dflash.laneBytes())) / 1e6 });
+         } else {
+-            std.log.info("Inkling 2 Mini DFlash2: {d} drafts a block from {s} (Apache-2.0), {s} head, chances {s}, block verification {s}, {d:.2} GB fixed, {d:.2} MB a stream", .{ d.depthCap(), dir, if (d.head) |h| (if (h.mode == .fp4) "nvfp4" else "fp8") else "bf16", ch_label, if (@import("mini_bv.zig").on()) "on" else "off", @as(f64, @floatFromInt(d.fixedBytes())) / 1e9, @as(f64, @floatFromInt(dflash.laneBytes())) / 1e6 });
++            std.log.info("Inkling 2 Mini DFlash2: {d} drafts a block (suffix={s}[min={d},max={d},wide_min={d},wide_c<={d},splice={d}]) from {s} (Apache-2.0), {s} head, chances {s}, block verification {s}, {d:.2} GB fixed, {d:.2} MB a stream", .{ d.depthCap(), if (d.suffix_cfg.enabled) "on" else "off", d.suffix_cfg.min_match, d.suffix_cfg.max_draft, d.suffix_cfg.wide_min_match, d.suffix_cfg.wide_max_streams, d.suffix_cfg.splice_min, dir, if (d.head) |h| (if (h.mode == .fp4) "nvfp4" else "fp8") else "bf16", ch_label, if (@import("mini_bv.zig").on()) "on" else "off", @as(f64, @floatFromInt(d.fixedBytes())) / 1e9, @as(f64, @floatFromInt(dflash.laneBytes())) / 1e6 });
+         }
+         return .{ .drafter = d.drafter(), .ctx = d, .close = closeDFlash, .reserve = reserveDFlash };
+     }
+diff --git a/zig/src/families/inkling2/mini_suffix.zig b/zig/src/families/inkling2/mini_suffix.zig
+new file mode 100644
+index 000000000..11d631645
+--- /dev/null
++++ b/zig/src/families/inkling2/mini_suffix.zig
+@@ -0,0 +1,1115 @@
++//! Per-stream O(1) 4-Gram Lazy Suffix Automaton (SAM) + VCAP-calibrated Wide Copy-Only Verify
++//! for Inkling 2 Mini DFlash2 (`TF_INKLING2_SUFFIX_DRAFT`).
++//!
++//! Host-only (`0.000 GB` GPU VRAM delta when disabled, `+2.36 MB` `held` tap stride for 32-row copy):
++//! - O(1) 4-gram lazy SAM trigger: maintains a bounded `32 KB` (`4096 x 4 x u16`) rolling
++//!   4-gram table per active greedy stream and does NOT allocate or build the full Suffix Automaton
++//!   until an exact 4-gram repeat extending to `min_match` is actually observed at the decode frontier.
++//!   Cold single-turn prompts with zero copying (and all sampled `t>0` rounds when `allow_sampled=0`)
++//!   pay `0.00 ms` SAM construction cost.
++//! - 32-row copy-only verify window: when SAM triggers a high-confidence exact match
++//!   (`match_len >= wide_min_match` or active `copy_streak > 0`) at solo/low concurrency
++//!   (`active_streams <= wide_max_streams`), emits up to `31` copied drafts (`32` verify rows,
++//!   gated by `TF_INKLING2_SUFFIX_MAX_DRAFT=31` with `=15` fallback), feeding calibrated probabilities
++//!   to `windows.allocate` (VCAP) and skipping the GPU DFlash2 `holdBatch` pass (`0.00 ms` GPU draft cost!).
++//! - Strict Exactness: Zero target-model math changes. Greedy (`t=0`) is 100% bit-identical to
++//!   `--no-drafts` and `TF_INKLING2_SUFFIX_DRAFT=0`. Sampled (`t>0`) skips all suffix work by default
++//!   (`TF_INKLING2_SUFFIX_SAMPLED=0`) so exact Block Verification (`0033`/`0041`) is untouched.
++const std = @import("std");
++const Allocator = std.mem.Allocator;
++
++pub const base_draft_cap: usize = 15;
++pub const max_draft_cap: usize = 31;
++pub const default_max_window: usize = 16_384;
++pub const default_min_match: u32 = 16;
++pub const default_max_draft: u32 = 31;
++pub const default_wide_min_match: u32 = 20;
++pub const default_wide_max_streams: u32 = 2;
++pub const default_splice_min: u32 = 0;
++
++const small_edge_limit: u32 = 8;
++const max_link_hops: usize = 64;
++
++/// O(1) 4-gram lazy trigger table geometry: 4096 sets x 4 ways x u16 = 32,768 bytes (< 64 KB per stream).
++pub const lazy_buckets: usize = 4096;
++pub const lazy_ways: usize = 4;
++pub const lazy_table_bytes: usize = lazy_buckets * lazy_ways * @sizeOf(u16);
++
++comptime {
++    std.debug.assert(lazy_table_bytes < 64 * 1024);
++    std.debug.assert((lazy_buckets & (lazy_buckets - 1)) == 0);
++    std.debug.assert(default_max_window < std.math.maxInt(u16));
++}
++
++pub const Config = struct {
++    enabled: bool = false,
++    min_match: u32 = default_min_match,
++    max_draft: u32 = default_max_draft,
++    wide_min_match: u32 = default_wide_min_match,
++    wide_max_streams: u32 = default_wide_max_streams,
++    splice_min: u32 = default_splice_min,
++    allow_sampled: bool = false,
++    trace: bool = false,
++
++    pub fn wideEnabled(cfg: Config) bool {
++        return cfg.enabled and cfg.max_draft > base_draft_cap and cfg.wide_max_streams > 0;
++    }
++
++    pub fn fromEnv(verify_draft_cap: u32) Config {
++        return resolve(
++            verify_draft_cap,
++            envSpan("TF_INKLING2_SUFFIX_DRAFT"),
++            envSpan("TF_INKLING2_SUFFIX_MIN_MATCH"),
++            envSpan("TF_INKLING2_SUFFIX_MAX_DRAFT"),
++            envSpan("TF_INKLING2_SUFFIX_WIDE_MIN_MATCH"),
++            envSpan("TF_INKLING2_SUFFIX_WIDE_MAX_STREAMS"),
++            envSpan("TF_INKLING2_SUFFIX_SPLICE_MIN"),
++            envSpan("TF_INKLING2_SUFFIX_SAMPLED"),
++            envSpan("TF_INKLING2_SUFFIX_TRACE"),
++        );
++    }
++
++    pub fn resolve(
++        verify_draft_cap: u32,
++        env_enabled: ?[]const u8,
++        env_min_match: ?[]const u8,
++        env_max_draft: ?[]const u8,
++        env_wide_min_match: ?[]const u8,
++        env_wide_max_streams: ?[]const u8,
++        env_splice_min: ?[]const u8,
++        env_sampled: ?[]const u8,
++        env_trace: ?[]const u8,
++    ) Config {
++        const cap: u32 = @min(verify_draft_cap, max_draft_cap);
++        var cfg: Config = .{
++            .enabled = parseBool(env_enabled, false),
++            .min_match = default_min_match,
++            .max_draft = @min(default_max_draft, cap),
++            .wide_min_match = default_wide_min_match,
++            .wide_max_streams = default_wide_max_streams,
++            .splice_min = default_splice_min,
++            .allow_sampled = parseBool(env_sampled, false),
++            .trace = parseBool(env_trace, false),
++        };
++        if (parseU32(env_min_match)) |v| cfg.min_match = std.math.clamp(v, 2, 64);
++        if (parseU32(env_max_draft)) |v| cfg.max_draft = std.math.clamp(v, 1, @max(cap, 1));
++        if (parseU32(env_wide_min_match)) |v| cfg.wide_min_match = std.math.clamp(v, 4, 64);
++        if (cfg.wide_min_match < cfg.min_match) cfg.wide_min_match = cfg.min_match;
++        if (parseU32(env_wide_max_streams)) |v| cfg.wide_max_streams = std.math.clamp(v, 0, 16);
++        if (parseU32(env_splice_min)) |v| {
++            cfg.splice_min = if (v == 0) 0 else std.math.clamp(v, 3, 64);
++        }
++        return cfg;
++    }
++};
++
++/// Whether the process environment requests 32-row copy-only verify (`SUFFIX_DRAFT != 0`, `MAX_DRAFT > 15`, `WIDE_MAX_STREAMS > 0`).
++pub fn wideRequested() bool {
++    return Config.fromEnv(max_draft_cap).wideEnabled();
++}
++
++fn envSpan(name: [*:0]const u8) ?[]const u8 {
++    const v = std.c.getenv(name) orelse return null;
++    return std.mem.span(v);
++}
++
++fn parseBool(raw: ?[]const u8, default: bool) bool {
++    const s = raw orelse return default;
++    const t = std.mem.trim(u8, s, " \t\r\n");
++    if (t.len == 0) return default;
++    if (t[0] == '0' or std.ascii.eqlIgnoreCase(t, "false") or std.ascii.eqlIgnoreCase(t, "off")) return false;
++    return true;
++}
++
++fn parseU32(raw: ?[]const u8) ?u32 {
++    const s = raw orelse return null;
++    const t = std.mem.trim(u8, s, " \t\r\n");
++    if (t.len == 0) return null;
++    return std.fmt.parseInt(u32, t, 10) catch null;
++}
++
++fn hash4(a: u32, b: u32, c: u32, d: u32) u32 {
++    var h: u32 = (a *% 0x9E37_79B1) ^ (b *% 0x85EB_CA77) ^ (c *% 0xC2B2_AE3D) ^ (d *% 0x27D4_EB2F);
++    h ^= h >> 16;
++    h *%= 0x7FEB_352D;
++    return h ^ (h >> 15);
++}
++
++fn tokenAt(history: []const u32, extra_pending: ?u32, idx: usize) u32 {
++    return if (idx < history.len) history[idx] else extra_pending.?;
++}
++
++/// Tiny (`32 KB`, `< 64 KB`) O(1) 4-way set-associative 4-gram hash trigger per stream.
++/// Indexes prompt & decode 4-grams in O(1)/token with zero SAM allocation until an exact
++/// 4-gram repeat extending to `trigger_len` is actually observed at the decode frontier.
++pub const Lazy4Gram = struct {
++    const Table = [lazy_buckets][lazy_ways]u16;
++
++    max_window: usize = default_max_window,
++    table: ?*Table = null,
++    window_start: usize = 0,
++    indexed_len: usize = 0,
++    anchor_head: u32 = 0,
++    anchor_mid_idx: usize = 0,
++    anchor_mid: u32 = 0,
++    anchor_tail: u32 = 0,
++
++    pub fn deinit(lz: *Lazy4Gram, gpa: Allocator) void {
++        if (lz.table) |t| {
++            gpa.destroy(t);
++            lz.table = null;
++        }
++        lz.window_start = 0;
++        lz.indexed_len = 0;
++    }
++
++    pub fn releaseTable(lz: *Lazy4Gram, gpa: Allocator) void {
++        if (lz.table) |t| {
++            gpa.destroy(t);
++            lz.table = null;
++        }
++    }
++
++    fn ensureTable(lz: *Lazy4Gram, gpa: Allocator) !*Table {
++        if (lz.table) |t| return t;
++        const t = try gpa.create(Table);
++        @memset(std.mem.asBytes(t), 0);
++        lz.table = t;
++        return t;
++    }
++
++    inline fn insertAt(tbl: *Table, history: []const u32, extra_pending: ?u32, win_start: usize, idx: usize) void {
++        const h = hash4(
++            tokenAt(history, extra_pending, idx - 3),
++            tokenAt(history, extra_pending, idx - 2),
++            tokenAt(history, extra_pending, idx - 1),
++            tokenAt(history, extra_pending, idx),
++        );
++        const row = &tbl[h & (lazy_buckets - 1)];
++        row[3] = row[2];
++        row[2] = row[1];
++        row[1] = row[0];
++        row[0] = @intCast((idx - win_start) + 1);
++    }
++
++    fn matchAtProbe(
++        tbl: *const Table,
++        history: []const u32,
++        extra_pending: ?u32,
++        win_start: usize,
++        idx: usize,
++        shift: usize,
++        trigger_len: u32,
++    ) bool {
++        if (idx < win_start + shift + 3) return false;
++        const pi = idx - shift;
++        const h = hash4(
++            tokenAt(history, extra_pending, pi - 3),
++            tokenAt(history, extra_pending, pi - 2),
++            tokenAt(history, extra_pending, pi - 1),
++            tokenAt(history, extra_pending, pi),
++        );
++        const row = &tbl[h & (lazy_buckets - 1)];
++        const min_end = win_start + @as(usize, trigger_len) - 1;
++        if (idx < min_end) return false;
++        for (row.*) |w| {
++            if (w == 0) continue;
++            const prev = win_start + @as(usize, w - 1) + shift;
++            if (prev >= idx or prev < min_end) continue;
++            var ok = true;
++            var m: usize = 0;
++            while (m < trigger_len) : (m += 1) {
++                if (tokenAt(history, extra_pending, prev - m) != tokenAt(history, extra_pending, idx - m)) {
++                    ok = false;
++                    break;
++                }
++            }
++            if (ok) return true;
++        }
++        return false;
++    }
++
++    fn saveAnchors(lz: *Lazy4Gram, history: []const u32, extra_pending: ?u32, total_len: usize) void {
++        lz.indexed_len = total_len;
++        const span = total_len - lz.window_start;
++        lz.anchor_head = tokenAt(history, extra_pending, lz.window_start);
++        lz.anchor_mid_idx = lz.window_start + span / 2;
++        lz.anchor_mid = tokenAt(history, extra_pending, lz.anchor_mid_idx);
++        lz.anchor_tail = tokenAt(history, extra_pending, total_len - 1);
++    }
++
++    /// Incrementally index newly arrived 4-grams in O(1)/token and probe the decode frontier.
++    /// Returns `true` iff an exact repeat of length `>= trigger_len` (`>= 4`) was observed at `total_len - 1`.
++    pub fn observeAndCheck(
++        lz: *Lazy4Gram,
++        gpa: Allocator,
++        history: []const u32,
++        extra_pending: ?u32,
++        trigger_len: u32,
++    ) !bool {
++        const total_len = history.len + @as(usize, @intFromBool(extra_pending != null));
++        const eff_trig: u32 = @max(@as(u32, 4), trigger_len);
++        if (total_len < 4) {
++            lz.indexed_len = 0;
++            lz.window_start = 0;
++            return false;
++        }
++        const tbl = try lz.ensureTable(gpa);
++        var need_rebuild = lz.indexed_len == 0 or
++            total_len <= lz.indexed_len or
++            total_len - lz.window_start > lz.max_window or
++            lz.window_start >= total_len or
++            lz.anchor_mid_idx >= total_len;
++        if (!need_rebuild) {
++            if (tokenAt(history, extra_pending, lz.window_start) != lz.anchor_head or
++                tokenAt(history, extra_pending, lz.anchor_mid_idx) != lz.anchor_mid or
++                tokenAt(history, extra_pending, lz.indexed_len - 1) != lz.anchor_tail)
++            {
++                need_rebuild = true;
++            }
++        }
++
++        const frontier = total_len - 1;
++        if (need_rebuild) {
++            @memset(std.mem.asBytes(tbl), 0);
++            const keep_cap = if (total_len > lz.max_window) @max(@as(usize, 4), lz.max_window / 2) else lz.max_window;
++            lz.window_start = if (total_len > lz.max_window) total_len - keep_cap else 0;
++            const first_idx = lz.window_start + 3;
++            if (first_idx < frontier) {
++                for (first_idx..frontier) |i| {
++                    insertAt(tbl, history, extra_pending, lz.window_start, i);
++                }
++            }
++        } else {
++            const first_new = @max(lz.window_start + 3, lz.indexed_len);
++            if (first_new < frontier) {
++                for (first_new..frontier) |i| {
++                    insertAt(tbl, history, extra_pending, lz.window_start, i);
++                }
++            }
++        }
++
++        // Probe the current decode frontier (shift=0, plus shift=4 when trigger_len >= 8 to eliminate
++        // 4-way eviction misses on repetitive trailing boilerplate like indentation/punctuation).
++        var hit = matchAtProbe(tbl, history, extra_pending, lz.window_start, frontier, 0, eff_trig);
++        if (!hit and eff_trig >= 8) {
++            hit = matchAtProbe(tbl, history, extra_pending, lz.window_start, frontier, 4, eff_trig);
++        }
++        if (hit) {
++            lz.saveAnchors(history, extra_pending, total_len);
++            return true;
++        }
++        if (frontier >= lz.window_start + 3) {
++            insertAt(tbl, history, extra_pending, lz.window_start, frontier);
++        }
++        lz.saveAnchors(history, extra_pending, total_len);
++        return false;
++    }
++};
++
++const Edge = struct {
++    token: u32,
++    to: u32,
++    next: i32,
++};
++
++const State = struct {
++    len: u32 = 0,
++    link: i32 = -1,
++    last_pos: i32 = -1,
++    prev_pos: i32 = -1,
++    first_edge: i32 = -1,
++    edge_count: u32 = 0,
++};
++
++pub const Match = struct {
++    match_len: u32 = 0,
++    end_pos: usize = 0,
++    tokens: []const u32 = &.{},
++};
++
++fn edgeKey(state: u32, token: u32) u64 {
++    return (@as(u64, state) << 32) | @as(u64, token);
++}
++
++/// Bounded-window incremental Suffix Automaton with exact most-recent & prior `endpos` tracking.
++/// Uses flat contiguous arrays (`tokens`, `states`, `edges`) plus a single shared hash map for
++/// high-degree states (`edge_count > 8`), ensuring zero per-state heap allocations and clean `deinit`.
++pub const SuffixAutomaton = struct {
++    max_window: usize = default_max_window,
++    tokens: std.ArrayList(u32) = .empty,
++    states: std.ArrayList(State) = .empty,
++    edges: std.ArrayList(Edge) = .empty,
++    big_edges: std.AutoHashMapUnmanaged(u64, u32) = .empty, // (state, token) -> edge index in `edges`
++    last_state: u32 = 0,
++    synced_len: usize = 0,
++    window_start: usize = 0,
++
++    pub fn deinit(sa: *SuffixAutomaton, gpa: Allocator) void {
++        sa.tokens.deinit(gpa);
++        sa.states.deinit(gpa);
++        sa.edges.deinit(gpa);
++        sa.big_edges.deinit(gpa);
++        sa.last_state = 0;
++        sa.synced_len = 0;
++        sa.window_start = 0;
++    }
++
++    pub fn reset(sa: *SuffixAutomaton, gpa: Allocator) !void {
++        sa.tokens.clearRetainingCapacity();
++        sa.states.clearRetainingCapacity();
++        sa.edges.clearRetainingCapacity();
++        sa.big_edges.clearRetainingCapacity();
++        try sa.states.append(gpa, .{});
++        sa.last_state = 0;
++        sa.synced_len = 0;
++        sa.window_start = 0;
++    }
++
++    fn ensureInit(sa: *SuffixAutomaton, gpa: Allocator) !void {
++        if (sa.states.items.len == 0) try sa.states.append(gpa, .{});
++    }
++
++    fn findEdgeIndex(sa: *const SuffixAutomaton, state: u32, token: u32) ?u32 {
++        const st = &sa.states.items[state];
++        if (st.edge_count > small_edge_limit) {
++            return sa.big_edges.get(edgeKey(state, token));
++        }
++        var idx = st.first_edge;
++        while (idx >= 0) {
++            const e = &sa.edges.items[@intCast(idx)];
++            if (e.token == token) return @intCast(idx);
++            idx = e.next;
++        }
++        return null;
++    }
++
++    fn lookup(sa: *const SuffixAutomaton, state: u32, token: u32) ?u32 {
++        const ei = sa.findEdgeIndex(state, token) orelse return null;
++        return sa.edges.items[ei].to;
++    }
++
++    fn addEdge(sa: *SuffixAutomaton, gpa: Allocator, state: u32, token: u32, to: u32) !void {
++        const ei: u32 = @intCast(sa.edges.items.len);
++        const first = sa.states.items[state].first_edge;
++        try sa.edges.append(gpa, .{ .token = token, .to = to, .next = first });
++        const st = &sa.states.items[state];
++        st.first_edge = @intCast(ei);
++        st.edge_count += 1;
++        if (st.edge_count == small_edge_limit + 1) {
++            // Promote all existing edges of this state into big_edges for O(1) lookup.
++            try sa.big_edges.ensureUnusedCapacity(gpa, st.edge_count);
++            var cur = st.first_edge;
++            while (cur >= 0) {
++                const e = &sa.edges.items[@intCast(cur)];
++                sa.big_edges.putAssumeCapacity(edgeKey(state, e.token), @intCast(cur));
++                cur = e.next;
++            }
++        } else if (st.edge_count > small_edge_limit) {
++            try sa.big_edges.put(gpa, edgeKey(state, token), ei);
++        }
++    }
++
++    fn setEdge(sa: *SuffixAutomaton, state: u32, token: u32, to: u32) void {
++        if (sa.findEdgeIndex(state, token)) |ei| {
++            sa.edges.items[ei].to = to;
++        }
++    }
++
++    fn cloneEdges(sa: *SuffixAutomaton, gpa: Allocator, src_state: u32, dst_state: u32) !void {
++        // Walk src_state's edge list by index (safe across sa.edges reallocation).
++        var cur = sa.states.items[src_state].first_edge;
++        while (cur >= 0) {
++            const e = sa.edges.items[@intCast(cur)];
++            const next = e.next;
++            try sa.addEdge(gpa, dst_state, e.token, e.to);
++            cur = next;
++        }
++    }
++
++    fn recordPos(sa: *SuffixAutomaton, start_state: i32, pos: i32) void {
++        var cur = start_state;
++        var hops: usize = 0;
++        while (cur > 0 and hops < max_link_hops) : (hops += 1) {
++            const st = &sa.states.items[@intCast(cur)];
++            if (st.last_pos == pos) break;
++            if (st.last_pos > st.prev_pos) st.prev_pos = st.last_pos;
++            st.last_pos = pos;
++            cur = st.link;
++        }
++    }
++
++    fn slideWindow(sa: *SuffixAutomaton, gpa: Allocator) !void {
++        const keep_len = @max(@as(usize, 1), sa.max_window / 2);
++        if (sa.tokens.items.len <= keep_len) return;
++        const start = sa.tokens.items.len - keep_len;
++        const saved = try gpa.dupe(u32, sa.tokens.items[start..]);
++        defer gpa.free(saved);
++        const old_synced = sa.synced_len;
++        const new_window_start = sa.window_start + start;
++        try sa.reset(gpa);
++        for (saved) |tok| try sa.extendRaw(gpa, tok);
++        sa.synced_len = old_synced;
++        sa.window_start = new_window_start;
++    }
++
++    pub fn extend(sa: *SuffixAutomaton, gpa: Allocator, tok: u32) !void {
++        try sa.ensureInit(gpa);
++        if (sa.tokens.items.len >= sa.max_window) {
++            try sa.slideWindow(gpa);
++        }
++        try sa.extendRaw(gpa, tok);
++    }
++
++    fn extendRaw(sa: *SuffixAutomaton, gpa: Allocator, tok: u32) !void {
++        const pos: i32 = @intCast(sa.tokens.items.len);
++        try sa.tokens.append(gpa, tok);
++
++        const cur: u32 = @intCast(sa.states.items.len);
++        const prev_len = sa.states.items[sa.last_state].len;
++        try sa.states.append(gpa, .{
++            .len = prev_len + 1,
++            .link = 0,
++            .last_pos = pos,
++            .prev_pos = -1,
++        });
++
++        var p: i32 = @intCast(sa.last_state);
++        while (p != -1) {
++            const pu: u32 = @intCast(p);
++            if (sa.lookup(pu, tok) != null) break;
++            try sa.addEdge(gpa, pu, tok, cur);
++            p = sa.states.items[pu].link;
++        }
++
++        if (p == -1) {
++            sa.states.items[cur].link = 0;
++        } else {
++            const pu: u32 = @intCast(p);
++            const q = sa.lookup(pu, tok).?;
++            if (sa.states.items[pu].len + 1 == sa.states.items[q].len) {
++                sa.states.items[cur].link = @intCast(q);
++            } else {
++                const clone: u32 = @intCast(sa.states.items.len);
++                const q_snap = sa.states.items[q];
++                try sa.states.append(gpa, .{
++                    .len = sa.states.items[pu].len + 1,
++                    .link = q_snap.link,
++                    .last_pos = q_snap.last_pos,
++                    .prev_pos = q_snap.prev_pos,
++                });
++                try sa.cloneEdges(gpa, q, clone);
++                var r: i32 = p;
++                while (r != -1) {
++                    const ru: u32 = @intCast(r);
++                    if (sa.lookup(ru, tok) != q) break;
++                    sa.setEdge(ru, tok, clone);
++                    r = sa.states.items[ru].link;
++                }
++                sa.states.items[q].link = @intCast(clone);
++                sa.states.items[cur].link = @intCast(clone);
++            }
++        }
++        sa.last_state = cur;
++        const link = sa.states.items[cur].link;
++        if (link > 0) sa.recordPos(link, pos);
++    }
++
++    /// Incrementally synchronize the automaton with the stream's exact token history (`history`
++    /// plus optional `extra_pending` on the first post-prefill hold before `commit` runs).
++    /// Verifies exact equality across the entire retained window so same-length prefix rewinds
++    /// or stream resets never retain stale context.
++    pub fn syncHistory(sa: *SuffixAutomaton, gpa: Allocator, history: []const u32, extra_pending: ?u32) !void {
++        const total_len = history.len + @as(usize, @intFromBool(extra_pending != null));
++        if (total_len == 0) {
++            if (sa.synced_len != 0) try sa.reset(gpa);
++            return;
++        }
++        var need_reset = sa.states.items.len == 0 or
++            total_len < sa.synced_len or
++            sa.window_start + sa.tokens.items.len != sa.synced_len;
++        if (!need_reset and sa.tokens.items.len > 0) {
++            if (sa.synced_len <= history.len) {
++                need_reset = !std.mem.eql(u32, sa.tokens.items, history[sa.window_start..sa.synced_len]);
++            } else {
++                // Only possible when extra_pending != null and synced_len == history.len + 1.
++                const hist_part = history.len - sa.window_start;
++                if (!std.mem.eql(u32, sa.tokens.items[0..hist_part], history[sa.window_start..])) {
++                    need_reset = true;
++                } else if (sa.tokens.items[hist_part] != extra_pending.?) {
++                    need_reset = true;
++                }
++            }
++        }
++        if (need_reset) {
++            try sa.reset(gpa);
++            const start = total_len -| sa.max_window;
++            sa.window_start = start;
++            for (start..total_len) |idx| {
++                try sa.extend(gpa, tokenAt(history, extra_pending, idx));
++            }
++            sa.synced_len = total_len;
++            return;
++        }
++        for (sa.synced_len..total_len) |idx| {
++            try sa.extend(gpa, tokenAt(history, extra_pending, idx));
++        }
++        sa.synced_len = total_len;
++    }
++
++    /// Longest strictly-prior match of the current suffix ending at `tokens[len - 1]`.
++    pub fn queryCurrentSuffix(sa: *const SuffixAutomaton, max_draft: usize) Match {
++        const n = sa.tokens.items.len;
++        if (n < 2 or max_draft == 0 or sa.states.items.len == 0) return .{};
++        const last_tok = sa.tokens.items[n - 1];
++        var cur = sa.states.items[sa.last_state].link;
++        while (cur > 0) {
++            const st = &sa.states.items[@intCast(cur)];
++            var end_pos = st.last_pos;
++            if (end_pos >= @as(i32, @intCast(n - 1))) {
++                end_pos = st.prev_pos;
++            }
++            if (end_pos >= 0) {
++                const ep: usize = @intCast(end_pos);
++                if (ep + 1 < n and sa.tokens.items[ep] == last_tok) {
++                    const start = ep + 1;
++                    const avail = @min(max_draft, n - start);
++                    if (avail > 0) {
++                        return .{
++                            .match_len = st.len,
++                            .end_pos = ep,
++                            .tokens = sa.tokens.items[start .. start + avail],
++                        };
++                    }
++                }
++            }
++            cur = st.link;
++        }
++        return .{};
++    }
++
++    /// Read-only query for `current_tokens ++ tail` (used for Mode 2 Hybrid Splice onto DFlash2).
++    pub fn queryWithTail(sa: *const SuffixAutomaton, tail: []const u32, max_draft: usize) Match {
++        const n = sa.tokens.items.len;
++        if (n < 2 or tail.len == 0 or max_draft == 0 or sa.states.items.len == 0) return .{};
++        var st_idx: i32 = @intCast(sa.last_state);
++        var mlen: u32 = sa.states.items[sa.last_state].len;
++        for (tail) |tok| {
++            while (st_idx != -1 and sa.lookup(@intCast(st_idx), tok) == null) {
++                st_idx = sa.states.items[@intCast(st_idx)].link;
++                mlen = if (st_idx != -1) sa.states.items[@intCast(st_idx)].len else 0;
++            }
++            if (st_idx == -1) {
++                st_idx = 0;
++                mlen = 0;
++            } else {
++                st_idx = @intCast(sa.lookup(@intCast(st_idx), tok).?);
++                mlen += 1;
++            }
++        }
++        const last_tail = tail[tail.len - 1];
++        var cur = st_idx;
++        var cur_mlen = mlen;
++        while (cur > 0) {
++            const st = &sa.states.items[@intCast(cur)];
++            const candidates = [2]i32{ st.last_pos, st.prev_pos };
++            for (candidates) |cand| {
++                if (cand >= 0) {
++                    const ep: usize = @intCast(cand);
++                    if (ep + 1 < n and sa.tokens.items[ep] == last_tail) {
++                        const start = ep + 1;
++                        const avail = @min(max_draft, n - start);
++                        if (avail > 0) {
++                            return .{
++                                .match_len = cur_mlen,
++                                .end_pos = ep,
++                                .tokens = sa.tokens.items[start .. start + avail],
++                            };
++                        }
++                    }
++                }
++            }
++            cur = st.link;
++            cur_mlen = if (cur > 0) sa.states.items[@intCast(cur)].len else 0;
++        }
++        return .{};
++    }
++};
++
++/// Per-stream adaptive continuation rate & silence-backoff tracker for suffix copies.
++pub const Tracker = struct {
++    landed_ema: f64 = 6.0 * 0.85,
++    broke_ema: f64 = 6.0 * 0.15,
++    copy_streak: u32 = 0,
++    consec_zero: u32 = 0,
++    silent_left: u32 = 0,
++
++    pub fn continuationRate(t: *const Tracker, match_len: u32, sampled: bool, wide_min_match: u32) f64 {
++        const prior: f64 = if (match_len >= wide_min_match or t.copy_streak > 0)
++            0.97
++        else if (match_len >= 16)
++            0.96
++        else if (match_len >= 10)
++            0.92
++        else if (match_len >= 7)
++            0.87
++        else if (match_len >= 6)
++            0.82
++        else
++            0.76;
++        const denom = t.landed_ema + t.broke_ema;
++        const emp: f64 = if (denom > 1e-6) t.landed_ema / denom else prior;
++        var r = 0.55 * prior + 0.45 * emp;
++        if (!sampled) {
++            if (t.copy_streak > 0) {
++                r = @max(r, 0.965);
++            } else if (match_len >= wide_min_match and t.consec_zero == 0) {
++                r = @max(r, 0.955);
++            }
++        } else {
++            if (t.copy_streak > 0) r = @max(r, 0.95);
++            r *= 0.85;
++        }
++        return std.math.clamp(r, 0.20, 0.985);
++    }
++
++    pub fn observe(t: *Tracker, kept: usize, broke: bool) void {
++        t.landed_ema = 0.90 * t.landed_ema + @as(f64, @floatFromInt(kept));
++        t.broke_ema = 0.90 * t.broke_ema + @as(f64, @floatFromInt(@intFromBool(broke)));
++        if (!broke and kept >= 2) {
++            t.copy_streak += 1;
++        } else {
++            t.copy_streak = 0;
++        }
++        if (kept == 0) {
++            t.consec_zero += 1;
++            if (t.consec_zero >= 3) {
++                t.silent_left = 6;
++                t.consec_zero = 0;
++            }
++        } else {
++            t.consec_zero = 0;
++        }
++    }
++
++    pub fn noteNonSuffixRound(t: *Tracker) void {
++        t.copy_streak = 0;
++    }
++};
++
++pub const OverrideResult = struct {
++    valid: usize = 0,
++    wide: bool = false,
++    match_len: u32 = 0,
++};
++
++/// Combined per-stream lazy 4-gram trigger, Suffix Automaton, and calibration state owned by `mini_dflash.LaneState`.
++pub const StreamState = struct {
++    lazy: Lazy4Gram = .{},
++    sa: SuffixAutomaton = .{},
++    tracker: Tracker = .{},
++    sam_active: bool = false,
++
++    pub fn deinit(s: *StreamState, gpa: Allocator) void {
++        s.lazy.deinit(gpa);
++        s.sa.deinit(gpa);
++        s.tracker = .{};
++        s.sam_active = false;
++    }
++
++    /// Direct eager sync (for unit tests and explicit callers).
++    pub fn syncHistory(s: *StreamState, gpa: Allocator, history: []const u32, extra_pending: ?u32) !void {
++        s.sam_active = true;
++        s.lazy.releaseTable(gpa);
++        try s.sa.syncHistory(gpa, history, extra_pending);
++    }
++
++    /// Lazy O(1) 4-gram gated sync: stays dormant (`sam_active == false`, 0 SAM states allocated) until an exact
++    /// 4-gram repeat extending to `min_match` is actually observed at the decode frontier, then activates and
++    /// synchronizes the full Suffix Automaton immediately for this round and all subsequent rounds.
++    /// Returns `true` iff SAM is active & synchronized.
++    pub fn syncLazy(s: *StreamState, gpa: Allocator, cfg: Config, history: []const u32, extra_pending: ?u32) !bool {
++        if (!cfg.enabled) return false;
++        if (s.sam_active) {
++            try s.sa.syncHistory(gpa, history, extra_pending);
++            return true;
++        }
++        // Mode 2 splice or sub-4-gram min_match require eager SAM; default (min_match=16, splice_min=0) stays lazy.
++        if (cfg.splice_min > 0 or cfg.min_match < 4) {
++            try s.syncHistory(gpa, history, extra_pending);
++            return true;
++        }
++        const triggered = try s.lazy.observeAndCheck(gpa, history, extra_pending, cfg.min_match);
++        if (!triggered) return false;
++        try s.syncHistory(gpa, history, extra_pending);
++        return true;
++    }
++
++    /// Mode 1: Attempt a full host-side suffix override (0.00 ms GPU draft cost!).
++    /// When `wide_cap > base_held` and a high-confidence match (`match_len >= wide_min_match` or active
++    /// `copy_streak > 0`) occurs on a greedy VCAP-trimmed stream, emits up to `wide_cap` (`<= 31`) copied
++    /// drafts (`wide = true`, exact length, zero padding). Otherwise emits up to `base_held` (`<= 15`,
++    /// padding tail with `pending` and zeroing tail chances so VCAP trims cleanly to `<= valid`).
++    pub fn tryOverride(
++        s: *StreamState,
++        cfg: Config,
++        pending: u32,
++        base_held: usize,
++        wide_cap: usize,
++        sampled: bool,
++        chances_on: bool,
++        vocab: usize,
++        out_tokens: *[max_draft_cap]u32,
++        out_chances: *[max_draft_cap]f64,
++    ) OverrideResult {
++        if (!cfg.enabled or !s.sam_active or base_held < 2 or base_held > max_draft_cap) return .{};
++        if (sampled and !cfg.allow_sampled) return .{};
++        if (s.tracker.silent_left > 0) {
++            s.tracker.silent_left -= 1;
++            return .{};
++        }
++        const min_m: u32 = if (sampled) @max(cfg.min_match + 2, 8) else cfg.min_match;
++        const base_limit = @min(base_held, @as(usize, cfg.max_draft));
++        const eff_wide_cap = @min(@min(wide_cap, @as(usize, cfg.max_draft)), max_draft_cap);
++        const can_wide = !sampled and chances_on and eff_wide_cap > base_held;
++        const query_limit = if (can_wide) eff_wide_cap else base_limit;
++        if (query_limit < 2) return .{};
++
++        const m = s.sa.queryCurrentSuffix(query_limit);
++        if (m.match_len < min_m or m.tokens.len < 2) return .{};
++
++        const use_wide = can_wide and (m.match_len >= cfg.wide_min_match or s.tracker.copy_streak > 0);
++        const cap_limit = if (use_wide) eff_wide_cap else base_limit;
++        const valid = @min(m.tokens.len, cap_limit);
++        if (valid < 2) return .{};
++        const is_wide = use_wide and valid > base_held;
++        if (!chances_on and valid < base_held) return .{}; // without VCAP trimming, never emit padded slots
++        for (m.tokens[0..valid]) |tok| {
++            if (tok >= vocab) return .{};
++        }
++
++        @memcpy(out_tokens[0..valid], m.tokens[0..valid]);
++        const r = s.tracker.continuationRate(m.match_len, sampled, cfg.wide_min_match);
++        var run: f64 = 1.0;
++        for (0..valid) |i| {
++            run *= r;
++            out_chances[i] = run;
++        }
++        if (!is_wide and valid < base_held) {
++            @memset(out_tokens[valid..base_held], pending);
++            @memset(out_chances[valid..base_held], 0.0);
++        }
++        return .{ .valid = valid, .wide = is_wide, .match_len = m.match_len };
++    }
++
++    /// Mode 2: Greedy Hybrid Splice onto DFlash2's drafted chain (off by default: `splice_min = 0`).
++    pub fn trySplice(
++        s: *const StreamState,
++        cfg: Config,
++        dflash_drafts: []const u32,
++        dflash_chances: []const f64,
++        vocab: usize,
++        out_tokens: *[max_draft_cap]u32,
++        out_chances: *[max_draft_cap]f64,
++    ) ?usize {
++        if (!cfg.enabled or !s.sam_active or cfg.splice_min == 0) return null;
++        const held = dflash_drafts.len;
++        if (held < 3 or held > max_draft_cap or dflash_chances.len < held) return null;
++        const max_k = @min(held - 1, 6);
++        var k: usize = 1;
++        while (k <= max_k) : (k += 1) {
++            const p_pref = dflash_chances[k - 1];
++            if (p_pref < 0.45) break;
++            const room = @min(held - k, @as(usize, cfg.max_draft));
++            if (room < 2) break;
++            const m = s.sa.queryWithTail(dflash_drafts[0..k], room);
++            if (m.match_len < cfg.splice_min or m.tokens.len < 2) continue;
++            var valid_toks = true;
++            for (m.tokens) |tok| {
++                if (tok >= vocab) {
++                    valid_toks = false;
++                    break;
++                }
++            }
++            if (!valid_toks) continue;
++            const r_suf = s.tracker.continuationRate(m.match_len, false, cfg.wide_min_match);
++            var exp_suf: f64 = 0.0;
++            var srun: f64 = 1.0;
++            for (0..m.tokens.len) |_| {
++                srun *= r_suf;
++                exp_suf += srun;
++            }
++            var exp_df: f64 = 0.0;
++            for (k..held) |j| {
++                exp_df += dflash_chances[j] / p_pref;
++            }
++            if (exp_suf > exp_df + 0.35) {
++                @memcpy(out_tokens[0..k], dflash_drafts[0..k]);
++                @memcpy(out_tokens[k .. k + m.tokens.len], m.tokens);
++                if (k + m.tokens.len < held) {
++                    @memcpy(out_tokens[k + m.tokens.len .. held], dflash_drafts[k + m.tokens.len .. held]);
++                }
++                @memcpy(out_chances[0..k], dflash_chances[0..k]);
++                var c_run = p_pref;
++                for (0..m.tokens.len) |j| {
++                    c_run *= r_suf;
++                    out_chances[k + j] = c_run;
++                }
++                if (k + m.tokens.len < held) {
++                    @memset(out_chances[k + m.tokens.len .. held], 0.0);
++                }
++                return k;
++            }
++        }
++        return null;
++    }
++};
++
++// ---------------------------------------------------------------------------------------------------------------
++// Host Unit Tests: O(1) 4-gram lazy trigger, 32-row copy-only verify bounds, rollback/rewind safety,
++// multi-stream isolation, high-degree edge promotion, bounded sliding window, backoff, splice, and =0/=15 switches.
++
++test "suffix automaton: exact longest most-recent match and continuation" {
++    const gpa = std.testing.allocator;
++    var sa: SuffixAutomaton = .{};
++    defer sa.deinit(gpa);
++    // Pattern [10, 20, 30, 40] occurs twice:
++    //   1st at 0..3 -> followed by [101, 102, 103]
++    //   2nd at 8..11 -> followed by [201, 202, 203]
++    // Current suffix ends with [10, 20, 30, 40] -> must pick MOST RECENT continuation [201, 202, 203]!
++    const seq = [_]u32{ 10, 20, 30, 40, 101, 102, 103, 99, 10, 20, 30, 40, 201, 202, 203, 88, 10, 20, 30, 40 };
++    try sa.syncHistory(gpa, &seq, null);
++    const m = sa.queryCurrentSuffix(5);
++    try std.testing.expectEqual(@as(u32, 4), m.match_len);
++    try std.testing.expectEqualSlices(u32, &.{ 201, 202, 203, 88, 10 }, m.tokens);
++}
++
++test "suffix automaton: incremental sync, extra_pending first draft, and rollback/rewind recovery" {
++    const gpa = std.testing.allocator;
++    var sa: SuffixAutomaton = .{};
++    defer sa.deinit(gpa);
++
++    const prompt = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 1 };
++    try sa.syncHistory(gpa, &prompt, 2);
++    const m0 = sa.queryCurrentSuffix(4);
++    try std.testing.expectEqual(@as(u32, 2), m0.match_len);
++    try std.testing.expectEqualSlices(u32, &.{ 3, 4, 5, 6 }, m0.tokens);
++
++    const ctx1 = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4 };
++    try sa.syncHistory(gpa, &ctx1, null);
++    const m1 = sa.queryCurrentSuffix(4);
++    try std.testing.expectEqual(@as(u32, 4), m1.match_len);
++    try std.testing.expectEqualSlices(u32, &.{ 5, 6, 7, 1 }, m1.tokens);
++
++    // Rollback/rewind: context shrunk or diverged -> must rebuild cleanly
++    const rewound = [_]u32{ 9, 8, 7, 6, 5, 9, 8, 7 };
++    try sa.syncHistory(gpa, &rewound, null);
++    const m2 = sa.queryCurrentSuffix(3);
++    try std.testing.expectEqual(@as(u32, 3), m2.match_len);
++    try std.testing.expectEqualSlices(u32, &.{ 6, 5, 9 }, m2.tokens);
++
++    // Same-length prefix mutation preserving the last 2 tokens -> must detect divergence and rebuild!
++    const same_len_mut = [_]u32{ 9, 8, 7, 42, 43, 9, 8, 7 };
++    try sa.syncHistory(gpa, &same_len_mut, null);
++    const m3 = sa.queryCurrentSuffix(3);
++    try std.testing.expectEqual(@as(u32, 3), m3.match_len);
++    try std.testing.expectEqualSlices(u32, &.{ 42, 43, 9 }, m3.tokens);
++}
++
++test "O(1) 4-gram lazy SAM trigger: zero SAM build on cold prompts, instant build on repeat, safe rewind & slide" {
++    const gpa = std.testing.allocator;
++    var s: StreamState = .{};
++    defer s.deinit(gpa);
++
++    const cfg4 = Config.resolve(31, "1", "4", "31", "20", "2", "0", "0", "0");
++    // Prompt itself contains an internal 4-gram repeat [10,11,12,13], followed by fresh cold decode tokens [500..540].
++    var hist: std.ArrayList(u32) = .empty;
++    defer hist.deinit(gpa);
++    try hist.appendSlice(gpa, &.{ 10, 11, 12, 13, 90, 91, 10, 11, 12, 13, 92, 93, 94, 95 });
++    for (0..40) |k| {
++        try hist.append(gpa, @intCast(500 + k));
++        const active = try s.syncLazy(gpa, cfg4, hist.items, null);
++        // Zero decode repeats -> SAM must NEVER be built!
++        try std.testing.expect(!active);
++        try std.testing.expect(!s.sam_active);
++        try std.testing.expectEqual(@as(usize, 0), s.sa.states.items.len);
++    }
++
++    // Now decode emits a 4-gram repeat [10, 11, 12, 13] -> triggers SAM immediately on that exact round!
++    try hist.appendSlice(gpa, &.{ 10, 11, 12, 13 });
++    const triggered = try s.syncLazy(gpa, cfg4, hist.items, null);
++    try std.testing.expect(triggered);
++    try std.testing.expect(s.sam_active);
++    try std.testing.expect(s.lazy.table == null); // lazy 32 KB table released once SAM takes over
++    try std.testing.expect(s.sa.states.items.len > 0);
++    const m = s.sa.queryCurrentSuffix(4);
++    try std.testing.expectEqual(@as(u32, 4), m.match_len);
++    try std.testing.expectEqualSlices(u32, &.{ 92, 93, 94, 95 }, m.tokens);
++
++    // Separate stream with min_match=16: short 6-gram repeats stay dormant; 16-gram repeat activates SAM!
++    var s16: StreamState = .{};
++    defer s16.deinit(gpa);
++    const cfg16 = Config.resolve(31, "1", "16", "31", "20", "2", "0", "0", "0");
++    var h16: std.ArrayList(u32) = .empty;
++    defer h16.deinit(gpa);
++    for (0..64) |i| try h16.append(gpa, @intCast(1000 + i));
++    // Repeat only 6 tokens (1010..1015) -> must stay dormant!
++    for (10..16) |i| try h16.append(gpa, @intCast(1000 + i));
++    try std.testing.expect(!try s16.syncLazy(gpa, cfg16, h16.items, null));
++    try std.testing.expect(!s16.sam_active);
++    try std.testing.expectEqual(@as(usize, 0), s16.sa.states.items.len);
++
++    // Rewind/mutate while dormant, then emit a real 16-token repeat (1020..1035) -> triggers SAM!
++    h16.shrinkRetainingCapacity(64);
++    try h16.append(gpa, 9999);
++    try std.testing.expect(!try s16.syncLazy(gpa, cfg16, h16.items, null));
++    for (20..36) |i| try h16.append(gpa, @intCast(1000 + i));
++    try std.testing.expect(try s16.syncLazy(gpa, cfg16, h16.items, null));
++    try std.testing.expect(s16.sam_active);
++    const m16 = s16.sa.queryCurrentSuffix(8);
++    try std.testing.expectEqual(@as(u32, 16), m16.match_len);
++    try std.testing.expectEqualSlices(u32, &.{ 1036, 1037, 1038, 1039, 1040, 1041, 1042, 1043 }, m16.tokens);
++}
++
++test "32-row copy-only verify bounds: wide_min_match, 31-draft cap, =15 fallback, and multi-stream isolation" {
++    const gpa = std.testing.allocator;
++    var s1: StreamState = .{};
++    defer s1.deinit(gpa);
++    var s2: StreamState = .{};
++    defer s2.deinit(gpa);
++
++    // Build a 100-token block [200..299], separator 999, then repeat 20 tokens [200..219] -> 80 tokens available after!
++    var seq: [121]u32 = undefined;
++    for (0..100) |i| seq[i] = @intCast(200 + i);
++    seq[100] = 999;
++    for (0..20) |i| seq[101 + i] = @intCast(200 + i);
++
++    const cfg31 = Config.resolve(31, "1", "16", "31", "20", "2", "0", "0", "0");
++    const cfg15 = Config.resolve(31, "1", "16", "15", "20", "2", "0", "0", "0");
++    const cfg_off = Config.resolve(31, "0", "16", "31", "20", "2", "0", "0", "0");
++    try std.testing.expect(cfg31.wideEnabled());
++    try std.testing.expect(!cfg15.wideEnabled());
++    try std.testing.expect(!cfg_off.wideEnabled());
++
++    try std.testing.expect(try s1.syncLazy(gpa, cfg31, &seq, null));
++    // Stream 2 has distinct tokens -> stays dormant & isolated from Stream 1!
++    var cold: [64]u32 = undefined;
++    for (&cold, 0..) |*t, i| t.* = @intCast(5000 + i);
++    try std.testing.expect(!try s2.syncLazy(gpa, cfg31, &cold, null));
++
++    var toks: [max_draft_cap]u32 = @splat(0);
++    var ch: [max_draft_cap]f64 = @splat(0);
++
++    // Wide 31-draft (32 verify rows) hit on 20-token exact match!
++    const ov_wide = s1.tryOverride(cfg31, 219, 15, 31, false, true, 10_000, &toks, &ch);
++    try std.testing.expect(ov_wide.wide);
++    try std.testing.expectEqual(@as(usize, 31), ov_wide.valid);
++    try std.testing.expectEqual(@as(u32, 20), ov_wide.match_len);
++    for (0..31) |i| try std.testing.expectEqual(@as(u32, @intCast(220 + i)), toks[i]);
++    try std.testing.expect(ch[0] >= 0.955 and ch[30] > 0.20);
++
++    // Context/draftRoom clamp: when wide_cap = 22, strictly clamps to 22 drafts!
++    const ov_clamped = s1.tryOverride(cfg31, 219, 15, 22, false, true, 10_000, &toks, &ch);
++    try std.testing.expect(ov_clamped.wide);
++    try std.testing.expectEqual(@as(usize, 22), ov_clamped.valid);
++
++    // =15 fallback: never emits >15 drafts and never sets wide=true!
++    const ov15 = s1.tryOverride(cfg15, 219, 15, 31, false, true, 10_000, &toks, &ch);
++    try std.testing.expect(!ov15.wide);
++    try std.testing.expectEqual(@as(usize, 15), ov15.valid);
++
++    // High concurrency (wide_cap = 0): caps cleanly to base_held=15 without wide!
++    const ov_high_c = s1.tryOverride(cfg31, 219, 15, 0, false, true, 10_000, &toks, &ch);
++    try std.testing.expect(!ov_high_c.wide);
++    try std.testing.expectEqual(@as(usize, 15), ov_high_c.valid);
++
++    // 16-token match (below wide_min_match=20, copy_streak=0) stays at <=15; once copy_streak>=1, promotes to 31!
++    const ov_short_match = s1.tryOverride(Config.resolve(31, "1", "16", "31", "24", "2", "0", "0", "0"), 219, 15, 31, false, true, 10_000, &toks, &ch);
++    try std.testing.expect(!ov_short_match.wide);
++    try std.testing.expectEqual(@as(usize, 15), ov_short_match.valid);
++    s1.tracker.observe(15, false); // full streak landed!
++    const ov_streak = s1.tryOverride(Config.resolve(31, "1", "16", "31", "24", "2", "0", "0", "0"), 219, 15, 31, false, true, 10_000, &toks, &ch);
++    try std.testing.expect(ov_streak.wide);
++    try std.testing.expectEqual(@as(usize, 31), ov_streak.valid);
++
++    // Stream 2 remains 0, and =0 off-switch strictly returns 0
++    try std.testing.expectEqual(@as(usize, 0), s2.tryOverride(cfg31, 5063, 15, 31, false, true, 10_000, &toks, &ch).valid);
++    try std.testing.expectEqual(@as(usize, 0), s1.tryOverride(cfg_off, 219, 15, 31, false, true, 10_000, &toks, &ch).valid);
++}
++
++test "suffix automaton: high-degree state promotion (>8 outgoing edges) and bounded window sliding" {
++    const gpa = std.testing.allocator;
++    var sa: SuffixAutomaton = .{ .max_window = 64 };
++    defer sa.deinit(gpa);
++
++    var seq: [100]u32 = undefined;
++    for (&seq, 0..) |*t, i| {
++        t.* = if (i % 2 == 0) 7 else @intCast(100 + i);
++    }
++    for (0..6) |k| seq[94 + k] = seq[70 + k];
++    try sa.syncHistory(gpa, &seq, null);
++    try std.testing.expect(sa.tokens.items.len <= 64);
++    const m = sa.queryCurrentSuffix(4);
++    try std.testing.expect(m.match_len >= 6);
++    try std.testing.expectEqualSlices(u32, seq[76..80], m.tokens);
++}
++
++test "hybrid override, splice, backoff, multi-stream isolation, and =0 off-switch" {
++    const gpa = std.testing.allocator;
++    var s1: StreamState = .{};
++    defer s1.deinit(gpa);
++    var s2: StreamState = .{};
++    defer s2.deinit(gpa);
++
++    const cfg_on = Config.resolve(15, "1", "6", "15", "20", "2", "6", "0", "0");
++    const cfg_off = Config.resolve(15, "0", "6", "15", "20", "2", "6", "0", "0");
++    try std.testing.expect(cfg_on.enabled);
++    try std.testing.expect(!cfg_off.enabled);
++    // Unset, the switch is off: the stock 8-token draft model keeps its window and nothing is allocated.
++    const cfg_unset = Config.resolve(31, null, null, null, null, null, null, null, null);
++    try std.testing.expect(!cfg_unset.enabled);
++    try std.testing.expect(!cfg_unset.wideEnabled());
++
++    const seq1 = [_]u32{ 10, 11, 12, 13, 14, 15, 50, 51, 52, 53, 54, 55, 99, 10, 11, 12, 13, 14, 15 };
++    const seq2 = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 };
++    try s1.syncHistory(gpa, &seq1, null);
++    try s2.syncHistory(gpa, &seq2, null);
++
++    var toks: [max_draft_cap]u32 = @splat(0);
++    var ch: [max_draft_cap]f64 = @splat(0);
++
++    try std.testing.expectEqual(@as(usize, 0), s1.tryOverride(cfg_off, 15, 15, 0, false, true, 1000, &toks, &ch).valid);
++    try std.testing.expectEqual(@as(usize, 0), s1.tryOverride(cfg_on, 15, 15, 0, true, true, 1000, &toks, &ch).valid);
++    try std.testing.expectEqual(@as(usize, 0), s2.tryOverride(cfg_on, 19, 15, 0, false, true, 1000, &toks, &ch).valid);
++
++    const ov = s1.tryOverride(cfg_on, 15, 15, 0, false, true, 1000, &toks, &ch);
++    try std.testing.expectEqual(@as(usize, 13), ov.valid);
++    try std.testing.expect(!ov.wide);
++    try std.testing.expectEqualSlices(u32, &.{ 50, 51, 52, 53, 54, 55 }, toks[0..6]);
++    try std.testing.expect(ch[0] > 0.7 and ch[12] > 0.0);
++    try std.testing.expectEqual(@as(f64, 0.0), ch[13]);
++    try std.testing.expectEqual(@as(f64, 0.0), ch[14]);
++
++    // Backoff after 3 consecutive 0-accept overrides silences for 6 asks
++    s1.tracker.observe(0, true);
++    s1.tracker.observe(0, true);
++    s1.tracker.observe(0, true);
++    try std.testing.expectEqual(@as(u32, 6), s1.tracker.silent_left);
++    for (0..6) |_| {
++        try std.testing.expectEqual(@as(usize, 0), s1.tryOverride(cfg_on, 15, 15, 0, false, true, 1000, &toks, &ch).valid);
++    }
++    try std.testing.expect(s1.tryOverride(cfg_on, 15, 15, 0, false, true, 1000, &toks, &ch).valid > 0);
++
++    // Mode 2 Hybrid Splice
++    var s3: StreamState = .{};
++    defer s3.deinit(gpa);
++    const seq3 = [_]u32{ 10, 11, 12, 13, 14, 15, 50, 51, 52, 53, 54, 55, 56, 99, 10, 11, 12, 13 };
++    try s3.syncHistory(gpa, &seq3, null);
++    const df_drafts = [_]u32{ 14, 15, 999, 998, 997, 996, 995 };
++    const df_chances = [_]f64{ 0.92, 0.85, 0.25, 0.08, 0.02, 0.01, 0.005 };
++    const sp = s3.trySplice(cfg_on, &df_drafts, &df_chances, 1000, &toks, &ch);
++    try std.testing.expectEqual(@as(?usize, 2), sp);
++    try std.testing.expectEqualSlices(u32, &.{ 14, 15, 50, 51, 52, 53, 54 }, toks[0..7]);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.85), ch[1], 1e-12);
++    try std.testing.expect(ch[2] > 0.60 and ch[6] > 0.20);
++}
+-- 
+2.54.0 (Apple Git-157)
+

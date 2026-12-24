@@ -1,0 +1,409 @@
+From cfe2c5f1778dccaf971a79a0856973d928f3255e Mon Sep 17 00:00:00 2001
+From: plotarmordev <plotarmordev@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 10:06:00 +0000
+Subject: [PATCH] inkling2: DFlash2 checkpoints declare their tap plan
+ (dflash_config.target_layer_ids)
+
+I let a DFlash2 checkpoint say which target visits the drafter taps:
+`target_layer_ids` in `dflash_config` or at the top level of config.json
+(given in both, the two must agree). Two plans are admitted: [5, 23, 41, 48],
+the stock DFlash2 plan and the default when the field is absent, and
+[42, 44, 46, 48]. Anything else is refused by name at load.
+
+The stock draft model declares the first plan, so it loads and serves as
+before.
+
+I also make a failed drafter load end in its error instead of a double
+free: the kernels now load before the drafter is allocated, so the
+drafter's own clean-up is the only one that runs. Before, any failure
+after the kernels had loaded (a missing weight file, a bad hot-vocabulary
+override) ran both clean-up paths on the same allocation. A failed
+attachment now releases the drafter the same way, and the context window
+is published only once the drafter is attached. The last check in
+zig/tests/inkling2_dflash_top.py covers both paths.
+---
+ zig/src/families/inkling2/mini_backend.zig    | 14 +--
+ zig/src/families/inkling2/mini_dflash.zig     | 19 ++--
+ .../families/inkling2/mini_dflash_semiar.zig  | 96 +++++++++++++++++--
+ zig/src/families/inkling2/mini_model.zig      |  1 +
+ zig/src/families/inkling2/mini_native.zig     |  8 +-
+ zig/src/families/inkling2/mini_visit.zig      | 22 +++--
+ zig/tests/inkling2_dflash_top.py              | 29 ++++++
+ 7 files changed, 158 insertions(+), 31 deletions(-)
+
+diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkling2/mini_backend.zig
+index 393edad5a..d5cc5bdfc 100644
+--- a/zig/src/families/inkling2/mini_backend.zig
++++ b/zig/src/families/inkling2/mini_backend.zig
+@@ -962,9 +962,10 @@ pub const Mini = struct {
+         l.held_rows = n;
+     }
+ 
+-    /// DSpark's taps only: the three visit inputs and the final normed row.
+-    fn validTaps(taps: []const u32) !void {
+-        if (!std.mem.eql(u32, taps, &taps_wanted)) return error.UnsupportedInkling2Taps;
++    /// Only the attached checkpoint's tap order is valid for this model.
++    fn validTaps(x: *const Mini, taps: []const u32) !void {
++        const wanted = if (x.dflash) |d| d.tap_plan.ids() else &taps_wanted;
++        if (!std.mem.eql(u32, taps, wanted)) return error.UnsupportedInkling2Taps;
+     }
+ 
+     /// Per-slot held-taps stride: 16 for standard DFlash2 (b8/b16) and DSpark with wide suffix off (zero extra VRAM),
+@@ -978,7 +979,7 @@ pub const Mini = struct {
+     /// From now on every forward taps its rows (before any stream opens: captured graphs are dropped).
+     fn prepareFeatures(ptr: *anyopaque, taps: []const u32) anyerror!void {
+         const x = self(ptr);
+-        try validTaps(taps);
++        try x.validTaps(taps);
+         if (x.lanes.count() != 0) return error.TapsAfterStreams;
+         if (x.held == null) {
+             const d_cap: ?u32 = if (x.dflash) |d| d.depthCap() else null;
+@@ -987,6 +988,7 @@ pub const Mini = struct {
+             x.held = try cuda.DeviceBuffer.alloc(x.d, x.m.slots * x.held_stride * x.m.tapRowBytes());
+         }
+         x.m.dropGraphs();
++        x.m.coda_taps = if (x.dflash) |d| d.tap_plan == .coda else false;
+         x.m.taps_on = true;
+     }
+ 
+@@ -994,7 +996,7 @@ pub const Mini = struct {
+     /// no other forward has run since; anything else is refused by name.
+     fn features(ptr: *anyopaque, s: *Stream, taps: []const u32, start: u64, count: u32) anyerror!be.Features {
+         const x = self(ptr);
+-        try validTaps(taps);
++        try x.validTaps(taps);
+         if (!x.m.taps_on) return error.UnpreparedInkling2Taps;
+         const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
+         const rb = x.m.tapRowBytes();
+@@ -1018,7 +1020,7 @@ pub const Mini = struct {
+     /// The prompt pass whole, `sink` taking each chunk's tapped rows as the chunk is made.
+     fn prefillFeatures(ptr: *anyopaque, s: *Stream, taps: []const u32, sink: be.FeatureSink) anyerror!void {
+         const x = self(ptr);
+-        try validTaps(taps);
++        try x.validTaps(taps);
+         const l = try x.opening(s);
+         errdefer x.dropLane(s);
+         while (true) {
+diff --git a/zig/src/families/inkling2/mini_dflash.zig b/zig/src/families/inkling2/mini_dflash.zig
+index 763be4a28..97cf62721 100644
+--- a/zig/src/families/inkling2/mini_dflash.zig
++++ b/zig/src/families/inkling2/mini_dflash.zig
+@@ -26,8 +26,7 @@ const Held = lanes.stream.Held;
+ const Lane = cuda.qmmf.Weight;
+ const DeviceBuffer = cuda.DeviceBuffer;
+ 
+-/// The target's tapped visits, in the order fc's input concatenates them (dflash_config.target_layer_ids).
+-pub const taps = [_]u32{ 5, 23, 41, 48 };
++pub const taps = semiar.taps;
+ pub const hidden = 2304;
+ const H = hidden;
+ pub const layers_n = 5;
+@@ -330,6 +329,7 @@ pub const Drafter = struct {
+     context: usize,
+     vocab: usize, // the unpadded vocabulary the target's head writes
+     target_eps: f32,
++    tap_plan: semiar.TapPlan,
+     layers: [layers_n]Layer = undefined,
+     fc: Lane = undefined,
+     hproj: Lane = undefined,
+@@ -552,18 +552,23 @@ pub const Drafter = struct {
+         }
+         const c = &target.config;
+         if (c.text.hidden != hidden or c.text.unpadded_vocab <= mask_token) return error.UnsupportedDFlash2Config;
+-        const x = try gpa.create(Drafter);
+-        errdefer gpa.destroy(x);
++        var kernels = try Kernels.load(d);
++        const x = create: {
++            errdefer kernels.mod.unload();
++            errdefer kernels.mtp.unload();
++            break :create try gpa.create(Drafter);
++        };
+         x.* = .{
+             .gpa = gpa,
+             .d = d,
+             .s = s,
+             .target = target,
+             .tk = tk,
+-            .k = try Kernels.load(d),
++            .k = kernels,
+             .context = context,
+             .vocab = c.text.unpadded_vocab,
+             .target_eps = c.text.eps,
++            .tap_plan = info.tap_plan,
+             .semiar = info.semiar,
+             .semiar_policy = semi_pol,
+             .nvfp4_backbone = nvfp4_on,
+@@ -1031,8 +1036,8 @@ pub const Drafter = struct {
+         return @ptrCast(@alignCast(ptr));
+     }
+ 
+-    fn tapsFn(_: *anyopaque) []const u32 {
+-        return &taps;
++    fn tapsFn(ptr: *anyopaque) []const u32 {
++        return self(ptr).tap_plan.ids();
+     }
+ 
+     fn factsFn(ptr: *anyopaque) dr.Facts {
+diff --git a/zig/src/families/inkling2/mini_dflash_semiar.zig b/zig/src/families/inkling2/mini_dflash_semiar.zig
+index 6c097400d..6e4fbc36d 100644
+--- a/zig/src/families/inkling2/mini_dflash_semiar.zig
++++ b/zig/src/families/inkling2/mini_dflash_semiar.zig
+@@ -30,6 +30,31 @@ pub const theta: f32 = 10000;
+ pub const eps: f32 = 1e-6;
+ pub const cap: f32 = 30;
+ pub const taps = [_]u32{ 5, 23, 41, 48 };
++pub const coda_taps = [_]u32{ 42, 44, 46, 48 };
++
++pub const TapPlan = enum {
++    legacy,
++    coda,
++
++    pub fn ids(plan: TapPlan) *const [taps.len]u32 {
++        return switch (plan) {
++            .legacy => &taps,
++            .coda => &coda_taps,
++        };
++    }
++
++    fn fromJson(value: std.json.Value) !TapPlan {
++        if (value != .array or value.array.items.len != taps.len) return error.UnsupportedDFlash2Config;
++        var ids_: [taps.len]u32 = undefined;
++        for (&ids_, value.array.items) |*id, item| {
++            if (item != .integer) return error.UnsupportedDFlash2Config;
++            id.* = std.math.cast(u32, item.integer) orelse return error.UnsupportedDFlash2Config;
++        }
++        if (std.mem.eql(u32, &ids_, &taps)) return .legacy;
++        if (std.mem.eql(u32, &ids_, &coda_taps)) return .coda;
++        return error.UnsupportedDFlash2Config;
++    }
++};
+ 
+ /// Per-lane Semi-AR state sizing (allocated ONLY for Semi-AR checkpoints):
+ /// - Committed K & V: [5 layers][2 (K/V)][16 committed rows (C_0, C_1)][1024] bf16 = 327,680 B
+@@ -45,6 +70,7 @@ pub const AdmitInfo = struct {
+     block_size: usize,
+     semiar: bool,
+     train_num_blocks: usize,
++    tap_plan: TapPlan,
+ };
+ 
+ pub const Policy = struct {
+@@ -248,7 +274,8 @@ pub fn admitConfigJson(gpa: std.mem.Allocator, text: []const u8) !AdmitInfo {
+         jsonIs(o, "sliding_window", window) and jsonNear(o, "rms_norm_eps", eps) and
+         jsonIs(dc, "mask_token_id", mask_token) and jsonIs(dc, "selector_top_k", top) and
+         jsonIs(dc, "selector_rank", rank) and jsonIs(dc, "conv_kernel_size", 2) and
+-        jsonIs(dc, "conv_group_size", group) and jsonNear(dc, "final_logit_softcapping", cap);
++        jsonIs(dc, "conv_group_size", group) and
++        jsonNear(if (is_semiar and dc.get("final_logit_softcapping") == null) o else dc, "final_logit_softcapping", cap);
+ 
+     if (o.get("rope_parameters")) |rp| {
+         if (rp != .object or !jsonNear(rp.object, "rope_theta", theta)) ok = false;
+@@ -258,16 +285,15 @@ pub fn admitConfigJson(gpa: std.mem.Allocator, text: []const u8) !AdmitInfo {
+         if (m != .string or !std.mem.eql(u8, m.string, "after_correction")) ok = false;
+     }
+ 
+-    if (dc.get("target_layer_ids")) |tv| {
+-        if (tv != .array or tv.array.items.len != taps.len) {
+-            ok = false;
+-        } else for (tv.array.items, taps) |t, w| {
+-            if (t != .integer or t.integer != w) ok = false;
+-        }
+-    } else ok = false;
++    // A checkpoint that does not name its taps uses the stock plan. Named in `dflash_config` or at the top level, the
++    // declaration stands; named in both, the two must agree.
++    const nested_taps: ?TapPlan = if (dc.get("target_layer_ids")) |declared| try TapPlan.fromJson(declared) else null;
++    const top_taps: ?TapPlan = if (o.get("target_layer_ids")) |declared| try TapPlan.fromJson(declared) else null;
++    if (nested_taps != null and top_taps != null and nested_taps.? != top_taps.?) return error.UnsupportedDFlash2Config;
++    const tap_plan: TapPlan = nested_taps orelse top_taps orelse .legacy;
+ 
+     if (!ok) return error.UnsupportedDFlash2Config;
+-    return .{ .block_size = bs, .semiar = is_semiar, .train_num_blocks = train_blocks };
++    return .{ .block_size = bs, .semiar = is_semiar, .train_num_blocks = train_blocks, .tap_plan = tap_plan };
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -404,6 +430,58 @@ test "Semi-AR config admission: accepts SemiARBlockCausalDFlash2, preserves b8/b
+     try t.expect(info.semiar);
+     try t.expectEqual(@as(usize, 8), info.block_size);
+     try t.expectEqual(@as(usize, 3), info.train_num_blocks);
++    try t.expectEqual(TapPlan.legacy, info.tap_plan);
++
++    // A checkpoint may declare its taps in both places and put the softcap at the top level.
++    const coda_prefix =
++        \\{"architecture":"SemiARBlockCausalDFlash2","hidden_size":2304,"intermediate_size":6912,
++        \\"num_hidden_layers":5,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,
++        \\"sliding_window":2048,"rms_norm_eps":1e-6,"final_logit_softcapping":30.0,"target_layer_ids":[42,44,46,48],
++        \\"dflash_config":{"target_layer_ids":
++    ;
++    const coda_suffix =
++        \\,"mini_block_size":8,"mask_token_id":200056,"selector_top_k":16,"selector_rank":256,
++        \\"conv_kernel_size":2,"conv_group_size":16}}
++    ;
++    const coda_info = try admitConfigJson(t.allocator, coda_prefix ++ "[42,44,46,48]" ++ coda_suffix);
++    try t.expectEqualSlices(u32, &.{ 42, 44, 46, 48 }, coda_info.tap_plan.ids());
++    var config_buf: [1024]u8 = undefined;
++    for ([_][]const u8{ "[5,23,41,48]", "[44,42,46,48]", "[42,44,46,47]", "[42,44,48]", "[42,42,46,48]" }) |bad| {
++        const bad_json = try std.fmt.bufPrint(&config_buf, "{s}{s}{s}", .{ coda_prefix, bad, coda_suffix });
++        try t.expectError(error.UnsupportedDFlash2Config, admitConfigJson(t.allocator, bad_json));
++    }
++
++    // Named in one of the two places only, the declaration is the plan.
++    const nested_no_taps_prefix =
++        \\{"architecture":"SemiARBlockCausalDFlash2","hidden_size":2304,"intermediate_size":6912,
++        \\"num_hidden_layers":5,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,
++        \\"sliding_window":2048,"rms_norm_eps":1e-6,"final_logit_softcapping":30.0,"target_layer_ids":[42,44,46,48],
++        \\"dflash_config":{
++    ;
++    const nested_no_taps_suffix =
++        \\"mini_block_size":8,"mask_token_id":200056,"selector_top_k":16,"selector_rank":256,
++        \\"conv_kernel_size":2,"conv_group_size":16}}
++    ;
++    const top_only_info = try admitConfigJson(t.allocator, nested_no_taps_prefix ++ nested_no_taps_suffix);
++    try t.expectEqual(TapPlan.coda, top_only_info.tap_plan);
++    const nested_only_prefix =
++        \\{"architecture":"SemiARBlockCausalDFlash2","hidden_size":2304,"intermediate_size":6912,
++        \\"num_hidden_layers":5,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,
++        \\"sliding_window":2048,"rms_norm_eps":1e-6,"final_logit_softcapping":30.0,
++        \\"dflash_config":{"target_layer_ids":
++    ;
++    const nested_only_info = try admitConfigJson(t.allocator, nested_only_prefix ++ "[42,44,46,48]" ++ coda_suffix);
++    try t.expectEqual(TapPlan.coda, nested_only_info.tap_plan);
++
++    // A DFlash2 checkpoint that does not name its taps uses the stock plan.
++    const no_taps_cfg =
++        \\{"hidden_size":2304,"intermediate_size":6912,"num_hidden_layers":5,"num_attention_heads":32,
++        \\"num_key_value_heads":8,"head_dim":128,"sliding_window":2048,"rms_norm_eps":1e-06,"rope_theta":10000.0,
++        \\"dflash_config":{"block_size":8,"mask_token_id":200056,"conv_kernel_size":2,"conv_group_size":16,
++        \\"selector_rank":256,"selector_top_k":16,"final_logit_softcapping":30.0,"selector_softcap_mode":"after_correction"}}
++    ;
++    const no_taps_info = try admitConfigJson(t.allocator, no_taps_cfg);
++    try t.expectEqual(TapPlan.legacy, no_taps_info.tap_plan);
+ 
+     const std_b16_cfg =
+         \\{
+diff --git a/zig/src/families/inkling2/mini_model.zig b/zig/src/families/inkling2/mini_model.zig
+index 0d6b374e1..bfeb5fcbd 100644
+--- a/zig/src/families/inkling2/mini_model.zig
++++ b/zig/src/families/inkling2/mini_model.zig
+@@ -245,6 +245,7 @@ pub const Model = struct {
+     /// The taps of the last forward's rows, bf16 [prompt_rows][taps_n][H], written once `taps_on`.
+     taps: u64 = 0,
+     taps_on: bool = false,
++    coda_taps: bool = false,
+     /// DFlash2's fixed context window (null when DSpark is attached, which reads full-prompt taps).
+     drafter_window: ?usize = null,
+     /// Prompt trim (P1): first row in the active prompt chunk that needs the full last visit, and whether all taps expire.
+diff --git a/zig/src/families/inkling2/mini_native.zig b/zig/src/families/inkling2/mini_native.zig
+index f5b10d44e..ca4c95efc 100644
+--- a/zig/src/families/inkling2/mini_native.zig
++++ b/zig/src/families/inkling2/mini_native.zig
+@@ -130,8 +130,10 @@ pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []con
+     if (own.b.lanes.count() != 0) return error.TapsAfterStreams;
+     if (dflash.isDFlash2(gpa, io, dir)) {
+         const d = try dflash.Drafter.init(gpa, io, own.m.d, own.s, &own.w, &own.k, own.m.context, dir);
+-        own.m.drafter_window = dflash.window;
++        errdefer d.deinit();
+         try own.b.attachDFlash(d);
++        own.m.drafter_window = dflash.window;
++        if (d.tap_plan == .coda) std.log.info("Inkling 2 Mini DFlash2 Coda taps: {any}", .{d.tap_plan.ids().*});
+         const ch_label = if (!d.chances) "off" else if (d.chances_shared) "all streams" else "lone streams";
+         if (d.semiar) {
+             std.log.info("Inkling 2 Mini DFlash2 Semi-AR: adaptive 1x8..{d}x8 ({d} max drafts, <= {d} streams, high_c={d}x8, tau1={d:.2}, tau2={d:.2}, backbone={s}, lowsync={}, fine_cal={}, vcap={}, bv={s}, suffix={s}[min={d},max={d},wide_min={d},wide_c<={d},splice={d}]) from {s}, {s} head, chances {s}, {d:.2} GB fixed, {d:.2} MB a stream", .{ d.semiar_policy.max_blocks, d.depthCap(), d.semiar_policy.max_streams, d.semiar_policy.high_c_blocks, d.semiar_policy.tau1, d.semiar_policy.tau2, d.backboneMode(), d.semiar_lowsync, d.fine_landing_on, d.vcap, if (@import("mini_bv.zig").on()) "on" else "off", if (d.suffix_cfg.enabled) "on" else "off", d.suffix_cfg.min_match, d.suffix_cfg.max_draft, d.suffix_cfg.wide_min_match, d.suffix_cfg.wide_max_streams, d.suffix_cfg.splice_min, dir, if (d.head) |h| (if (h.mode == .fp4) "nvfp4" else "fp8") else "bf16", ch_label, @as(f64, @floatFromInt(d.fixedBytes())) / 1e9, @as(f64, @floatFromInt(d.streamBytes())) / 1e6 });
+@@ -214,7 +216,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+         error.Inkling2MiniNoRollback => "Inkling 2 Mini on CUDA rolls a window back only right after its verify (another forward ran in between)",
+         error.Inkling2KeepPath => "Inkling 2 Mini on CUDA keeps a prefix of a verified window: a kept path is empty or longer than the window",
+         error.Inkling2TapsNotHeld => "the DSpark drafter asked for tapped rows the target no longer holds (they are kept only until the stream's next forward)",
+-        error.UnsupportedInkling2Taps => "a drafter asked Inkling 2 Mini for taps other than its DSpark head's (visits 5, 23, 41 and the final norm, 48)",
++        error.UnsupportedInkling2Taps => "a drafter asked Inkling 2 Mini for taps that do not match its attached checkpoint",
+         error.UnpreparedInkling2Taps => "Inkling 2 Mini's tapped rows were read before the drafter attached",
+         error.Inkling2NotLooped => "Inkling 2 Small (model_type inkling2) has no CUDA engine yet: this one serves inkling2_loop",
+         error.Inkling2WeightMap => "the checkpoint's tensors differ from what its config.json implies (the log names each one)",
+@@ -229,7 +231,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+         error.TapsAfterStreams => "the drafter attaches before any stream opens",
+         error.DFlash2MissingFile => "--drafter: that folder has no model.safetensors or config.json of a DFlash2 draft model",
+         error.DFlash2MissingTensor, error.DFlash2TensorShape => "--drafter: that model.safetensors is not Inkling 2 Mini's DFlash2 draft (the log names the tensor)",
+-        error.UnsupportedDFlash2Config => "--drafter: that config.json is not the DFlash2 draft this engine serves (incoai/Inkling-2-Mini-DFlash2: 5 layers, block 8, taps 5/23/41/48)",
++        error.UnsupportedDFlash2Config => "--drafter: unsupported Inkling 2 Mini DFlash2 config (tap sets: 5/23/41/48 or 42/44/46/48)",
+         error.DFlash2WeightRange => "--drafter: a DFlash2 weight has no finite nonzero range for its FP8 copy (TF_INKLING2_DRAFT_LAYERS8=0 serves it in BF16)",
+         error.StructuresUnsupported => "structured output is not built for Inkling 2 Mini on CUDA yet",
+         error.NoAllowedToken => "structured output: the grammar allowed no token with a usable score at this step",
+diff --git a/zig/src/families/inkling2/mini_visit.zig b/zig/src/families/inkling2/mini_visit.zig
+index d939f56e1..a1457b2a4 100644
+--- a/zig/src/families/inkling2/mini_visit.zig
++++ b/zig/src/families/inkling2/mini_visit.zig
+@@ -100,6 +100,18 @@ fn kvWidth(m: *const Model) usize {
+     return @as(usize, m.c.local.kv) * m.c.local.dim;
+ }
+ 
++fn walkVisits(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, comptime visits: @TypeOf(mm.tap_visits)) !usize {
++    var cur: usize = 0;
++    for (0..m.w.plan.visits.len) |v| {
++        if (m.taps_on and !m.skip_final_taps) {
++            if (std.mem.indexOfScalar(u32, &visits, @intCast(v))) |slot| try m.tap(k, s, m.s.h[cur], r.n, slot);
++        }
++        try visitOne(m, k, s, r, @intCast(v), m.s.h[cur], m.s.h[1 - cur]);
++        cur = 1 - cur;
++    }
++    return cur;
++}
++
+ /// The whole forward: embedding, every visit, then the head's rows [head0, head0 + heads).
+ pub fn run(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, head0: usize, heads: usize) !void {
+     const t = m.c;
+@@ -108,12 +120,10 @@ pub fn run(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, head0:
+     if (r.prompt) if (m.vision) |vis| if (m.vision_slot) |slot| {
+         try vis.splice(&k.ops, s, slot, m.vision_p0, r.n, m.s.h[0]);
+     };
+-    var cur: usize = 0;
+-    for (0..m.w.plan.visits.len) |v| {
+-        if (m.taps_on and !m.skip_final_taps) if (std.mem.indexOfScalar(u32, &mm.tap_visits, @intCast(v))) |tp| try m.tap(k, s, m.s.h[cur], r.n, tp);
+-        try visitOne(m, k, s, r, @intCast(v), m.s.h[cur], m.s.h[1 - cur]);
+-        cur = 1 - cur;
+-    }
++    const cur = if (m.taps_on and m.coda_taps)
++        try walkVisits(m, k, s, r, @import("mini_dflash_semiar.zig").coda_taps[0..mm.tap_visits.len].*)
++    else
++        try walkVisits(m, k, s, r, mm.tap_visits);
+     if (heads == 0 and (!m.taps_on or m.skip_final_taps)) return;
+     const plane = r.n * h * 2;
+     const nb = m.w.plan.final_sources - 1;
+diff --git a/zig/tests/inkling2_dflash_top.py b/zig/tests/inkling2_dflash_top.py
+index 162bc4135..3d374b578 100644
+--- a/zig/tests/inkling2_dflash_top.py
++++ b/zig/tests/inkling2_dflash_top.py
+@@ -235,3 +235,32 @@ exclude(lost)  # a busy pin that did not drain is always owned
+ exclude(And(freed, owned))  # never both
+ exclude(And(busy, Not(If(recorded, event_ok, stream_ok)), freed))  # never freed without proof of completion
+ print('DFlash2 low-sync pin: a busy pin that did not drain stays owned (before: SAT; after: UNSAT)')
++
++# A failed load or attachment releases each resource once. Kernels.load (two modules), gpa.create, the weights and
++# attachDFlash may each fail. Before, the kernels loaded inside the drafter's initializer after create, under two
++# teardown guards, and the window was published before the attachment.
++load_ok, create_ok, weights_ok, attach_ok = Bools('load_ok create_ok weights_ok attach_ok')
++
++
++def open_drafter(fixed):
++    """Releases of the kernels, the drafter and its weights on a failure, then whether the window was published."""
++    if fixed:
++        drafter, attached = And(load_ok, create_ok), And(load_ok, create_ok, weights_ok, attach_ok)
++        # a failed create: two errdefers unload the kernels; later: the drafter's deinit, once
++        return (If(And(load_ok, Not(create_ok)), 1, If(And(drafter, Not(attached)), 1, 0)), If(And(drafter, Not(attached)), 1, 0),
++                If(And(drafter, weights_ok, Not(attached)), 1, 0), attached)
++    created, attached = create_ok, And(create_ok, load_ok, weights_ok, attach_ok)
++    # a failed load: destroy(x) from the outer guard and x.deinit() from the inner one; a failed attachment: nothing
++    return (If(And(created, load_ok, Not(weights_ok)), 1, 0), If(And(created, load_ok, Not(weights_ok)), 2, 0), IntVal(0),
++            And(created, load_ok, weights_ok))
++
++
++kernels, drafter, weights, published = open_drafter(False)
++exhibit(And(create_ok, load_ok, Not(weights_ok), drafter > 1))  # destroyed twice on a failed load
++exhibit(And(create_ok, load_ok, weights_ok, Not(attach_ok), published, kernels == 0, drafter == 0))  # published, never released
++kernels, drafter, weights, published = open_drafter(True)
++exclude(Or(kernels > 1, drafter > 1, weights > 1))
++exclude(And(Not(attach_ok), Or(kernels != If(load_ok, 1, 0), drafter != If(And(load_ok, create_ok), 1, 0),
++                                weights != If(And(load_ok, create_ok, weights_ok), 1, 0))))
++exclude(And(published, Not(And(load_ok, create_ok, weights_ok, attach_ok))))
++print('DFlash2 drafter load: a failed load or attachment releases each resource once and publishes nothing (before: SAT; after: UNSAT)')
+-- 
+2.54.0 (Apple Git-157)
+

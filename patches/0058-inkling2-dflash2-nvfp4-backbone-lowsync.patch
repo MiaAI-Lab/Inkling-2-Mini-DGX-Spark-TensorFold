@@ -1,0 +1,1457 @@
+From 39396e2a12ed1536ad61ca58332da7de0af1d400 Mon Sep 17 00:00:00 2001
+From: plotarmordev <plotarmordev@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 10:04:00 +0000
+Subject: [PATCH] inkling2: NVFP4 drafter backbone and low-sync Semi-AR passes
+ (TF_INKLING2_DFLASH2_NVFP4, TF_INKLING2_SEMIAR_LOWSYNC)
+
+I add two opt-in switches for the DFlash2 drafters. Both are off by default,
+and with both off the FP8 path is bit-identical to before.
+
+TF_INKLING2_DFLASH2_NVFP4=1 quantizes the five backbone projections
+(qkv, o, gate-up and down) from the checkpoint's BF16 tensors straight to
+packed NVFP4 for sm_121, without keeping FP8 or BF16 device copies of the
+quantized weights. TF_INKLING2_DFLASH2_NVFP4_FC=1 does the same for fc and
+the token projection. The drafter only proposes and the target verifies,
+so a greedy reply does not change. A sampled reply follows the target's
+distribution exactly; under block verification its tokens depend on the
+draft model's proposals, as they do for any draft model.
+
+TF_INKLING2_SEMIAR_LOWSYNC=1, for a Semi-AR drafter, replaces the blocking
+stream sync and the pageable per-stream downloads between the passes with a
+pinned 4 KB buffer, a 64-byte decision header a stream and one ordering
+event. The pin is a copy_source.Buffer: its custody record is reserved at
+allocation, before the first asynchronous copy, and a teardown whose wait
+fails hands it to the quarantine without allocating. Before, the record was
+allocated at teardown, so an exhausted record pool left a live pin with no
+owner.
+---
+ zig/kernels/cuda/inkling2/dflash.cu           |  10 +-
+ zig/src/families/inkling2/host_test.zig       |   1 +
+ zig/src/families/inkling2/inkling2.zig        |   2 +
+ zig/src/families/inkling2/mini_dflash.zig     | 481 ++++++++++++----
+ .../families/inkling2/mini_dflash_nvfp4.zig   | 525 ++++++++++++++++++
+ zig/src/families/inkling2/mini_native.zig     |   6 +-
+ zig/tests/inkling2_dflash_top.py              |  25 +
+ 7 files changed, 936 insertions(+), 114 deletions(-)
+ create mode 100644 zig/src/families/inkling2/mini_dflash_nvfp4.zig
+
+diff --git a/zig/kernels/cuda/inkling2/dflash.cu b/zig/kernels/cuda/inkling2/dflash.cu
+index 95ef82256..a7fd6e25d 100644
+--- a/zig/kernels/cuda/inkling2/dflash.cu
++++ b/zig/kernels/cuda/inkling2/dflash.cu
+@@ -916,12 +916,14 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2d_norm_slice(
+ // Semi-AR candidate_selector walk across Pass 0 (7 drafts: d_idx 0..6), Pass 1 (8 drafts: 7..14), Pass 2 (8 drafts: 15..22),
+ // writing into a fixed-stride `walk_stride` (24) walk buffer per stream:
+ //   walk[0..walk_stride): anchor + drafts, chances at walk + walk_stride, BV laws at walk + 2 * walk_stride.
++// Optional `hdr` (non-null when TF_INKLING2_SEMIAR_LOWSYNC=1): packs the active pass's 8 tokens + 8 chances (64 B/stream)
++// contiguously into `hdr[s * 16 .. s * 16 + 15]` for a single narrow async D2H copy.
+ // grid (S), 256 threads.
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2d_select_semiar(
+     const int* __restrict__ ids, const int* __restrict__ cand, const float* __restrict__ g,
+     const __nv_bfloat16* __restrict__ pred, const __nv_bfloat16* __restrict__ succ,
+     const uint64_t* __restrict__ walks, float cap, const DraftKey* __restrict__ keys,
+-    int walk_stride, int pass_idx) {
++    int walk_stride, int pass_idx, uint32_t* __restrict__ hdr) {
+     __shared__ float pg[RANK];
+     __shared__ float sc[TOP];
+     __shared__ int prev_s;
+@@ -1015,4 +1017,10 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2d_select_semiar(
+         }
+         __syncthreads();
+     }
++    if (hdr != nullptr && tid < 16) {
++        const int base = pass_idx * 8;
++        hdr[(long long)s * 16 + tid] = (tid < 8)
++            ? static_cast<uint32_t>(walk[base + tid])
++            : static_cast<uint32_t>(__float_as_int(chances[base + (tid - 8)]));
++    }
+ }
+diff --git a/zig/src/families/inkling2/host_test.zig b/zig/src/families/inkling2/host_test.zig
+index f55bc4f1e..161513efe 100644
+--- a/zig/src/families/inkling2/host_test.zig
++++ b/zig/src/families/inkling2/host_test.zig
+@@ -7,6 +7,7 @@ test {
+     _ = @import("mini_host_test.zig");
+     _ = @import("mini_bv.zig");
+     _ = @import("mini_dflash_b16.zig");
++    _ = @import("mini_dflash_nvfp4.zig");
+     _ = @import("mini_dflash_semiar.zig");
+     _ = @import("mini_suffix.zig");
+     _ = @import("plan.zig");
+diff --git a/zig/src/families/inkling2/inkling2.zig b/zig/src/families/inkling2/inkling2.zig
+index 5c8c87d1b..a020d9304 100644
+--- a/zig/src/families/inkling2/inkling2.zig
++++ b/zig/src/families/inkling2/inkling2.zig
+@@ -17,6 +17,7 @@ pub const mini_vision = @import("mini_vision.zig");
+ pub const mini_dspark = @import("mini_dspark.zig");
+ pub const mini_dflash = @import("mini_dflash.zig");
+ pub const mini_dflash_b16 = @import("mini_dflash_b16.zig");
++pub const mini_dflash_nvfp4 = @import("mini_dflash_nvfp4.zig");
+ pub const mini_dflash_semiar = @import("mini_dflash_semiar.zig");
+ /// Per-stream Suffix Automaton context-copy & splice hybrid drafter (TF_INKLING2_SUFFIX_DRAFT).
+ pub const mini_suffix = @import("mini_suffix.zig");
+@@ -42,6 +43,7 @@ test {
+     _ = mini_dspark;
+     _ = mini_dflash;
+     _ = mini_dflash_b16;
++    _ = mini_dflash_nvfp4;
+     _ = mini_dflash_semiar;
+     _ = mini_suffix;
+     _ = mini_bv;
+diff --git a/zig/src/families/inkling2/mini_dflash.zig b/zig/src/families/inkling2/mini_dflash.zig
+index 4f80cc3bd..6dc988060 100644
+--- a/zig/src/families/inkling2/mini_dflash.zig
++++ b/zig/src/families/inkling2/mini_dflash.zig
+@@ -15,6 +15,7 @@ const ops = @import("ops.zig");
+ const hotvocab = @import("mini_hotvocab.zig");
+ const bv = @import("mini_bv.zig");
+ const b16 = @import("mini_dflash_b16.zig");
++const nvfp4_df = @import("mini_dflash_nvfp4.zig");
+ const semiar = @import("mini_dflash_semiar.zig");
+ const ring_live = @import("mini_dflash_ring.zig");
+ const suffix_mod = @import("mini_suffix.zig");
+@@ -294,6 +295,7 @@ const LaneState = struct {
+     block_used: u32 = block, // block size (8 or 16) used by the last hold pass for this stream
+     anchor: u64 = 0, // the last hold's pending position
+     fetched: bool = false, // the last hold's walk is on the host
++    hdr_loaded: bool = false, // low-sync Semi-AR copied the pass decision header into `walk`
+     walk: [max_walk_words]u32 = @splat(0), // [0..block_used) path, [block_used..2*block_used) chances, [2*block_used..) BV laws
+     holds: u64 = 0, // holds so far: block verification's draft nonce
+     bv: bool = false, // the last hold drew its drafts for block verification (own noise, laws in the walk)
+@@ -380,7 +382,10 @@ pub const Drafter = struct {
+     // Semi-AR Block-Causal DFlash2 weights & scratch (allocated ONLY when `semiar == true`)
+     semiar: bool = false,
+     semiar_policy: semiar.Policy = .{},
+-    tok_proj: ?Lane = null, // tok_injector.tok_proj.weight [H, H] (FP8 when layers8On(), BF16 fallback)
++    nvfp4_backbone: bool = false,
++    nvfp4_fc: bool = false,
++    semiar_lowsync: bool = false,
++    tok_proj: ?Lane = null, // tok_injector.tok_proj.weight [H, H] (FP8/NVFP4 or BF16 fallback)
+     tok_gate: u64 = 0, // tok_injector.tok_gate bf16 [H]
+     mask_gate: u64 = 0, // tok_injector.mask_gate bf16 [H]
+     mask_emb: u64 = 0, // precomputed emb(mask_token) bf16 [H]
+@@ -388,6 +393,11 @@ pub const Drafter = struct {
+     semi_proj: u64 = 0, // bf16 [max_commit_streams * 8, H]
+     semi_states: u64 = 0, // u64 [max_batch] per-stream Semi-AR state pointers
+     semi_cids: u64 = 0, // i32 [max_commit_streams * 8] commit token ids
++    semi_hdr: u64 = 0, // u32 [max_batch * 16] contiguous device pass decision header (LOWSYNC=1 only)
++    semi_pin: ?cuda.copy_source.Buffer = null, // <= 4 KB pinned host scratch that owns its custody record from allocation (LOWSYNC=1 only)
++    semi_pending_pass: usize = 0,
++    semi_pending_n: usize = 0,
++    semi_pending_streams: [max_batch]?*Stream = @splat(null),
+     hold_graphs: [max_batch + 1][2][2]?cuda.graph.Exec = @splat(@splat(@splat(null))), // [S][keyed][is_b16]
+     semiar_pass0_graphs: [max_batch + 1][2]?cuda.graph.Exec = @splat(@splat(null)), // [S][keyed]
+     semiar_next_graphs: [max_batch + 1][2][2]?cuda.graph.Exec = @splat(@splat(@splat(null))), // [S_act][keyed][pass_idx - 1]
+@@ -425,6 +435,10 @@ pub const Drafter = struct {
+         return if (x.semiar) laneBytesSemiar() else laneBytes();
+     }
+ 
++    pub fn backboneMode(x: *const Drafter) []const u8 {
++        return nvfp4_df.backboneLabel(x.nvfp4_backbone, x.nvfp4_fc, layers8On());
++    }
++
+     fn alloc(x: *Drafter, bytes: usize) !u64 {
+         var b = try DeviceBuffer.alloc(x.d, @max(bytes, 256));
+         errdefer b.free();
+@@ -462,10 +476,57 @@ pub const Drafter = struct {
+         return cuda.modelopt.bf16Weight(try x.upload(std.mem.sliceAsBytes(out)), n, k);
+     }
+ 
++    /// Rows of `parts` stacked as one [sum n][k] weight and quantized directly on the host to native
++    /// `sm_121` NVFP4 (`E2M1` + block-16 `E4M3` micro-scales + FP32 global scale), never uploading an
++    /// unused BF16/FP8 copy to the GPU. When `allow_zero` is true and the tensor is identically zero
++    /// (e.g. Step-0 zero-init `tok_proj`), falls back cleanly to BF16 via `pack(parts)`.
++    fn packNvfp4(x: *Drafter, parts: []const core.checkpoint.Tensor, allow_zero: bool) !Lane {
++        const k = parts[0].dim(1);
++        if (k % nvfp4_df.k_align != 0) return error.DFlash2WeightRange;
++        var n: usize = 0;
++        for (parts) |p| {
++            if (p.dim(1) != k) return error.DFlash2TensorShape;
++            n += p.dim(0);
++        }
++        const src = try x.gpa.alloc(u16, n * k);
++        defer x.gpa.free(src);
++        var at: usize = 0;
++        for (parts) |p| {
++            @memcpy(std.mem.sliceAsBytes(src[at..][0 .. p.dim(0) * k]), p.bytes[0 .. p.dim(0) * k * 2]);
++            at += p.dim(0) * k;
++        }
++        const codes = try x.gpa.alloc(u8, n * (k / 2));
++        defer x.gpa.free(codes);
++        const scales = try x.gpa.alloc(u8, n * (k / nvfp4_df.block_size));
++        defer x.gpa.free(scales);
++        const gs = (try nvfp4_df.quantizeMatrixBf16(src, n, k, codes, scales)) orelse {
++            if (allow_zero) return x.pack(parts);
++            return error.DFlash2WeightRange;
++        };
++        const opad: usize = cuda.nvfp4.padded(n);
++        const kg = k / cuda.nvfp4.group;
++        const words = try x.gpa.alloc(u32, opad / 64 * kg * 512);
++        defer x.gpa.free(words);
++        cuda.nvfp4.packWords(words, codes, n, k);
++        const tiles = try x.gpa.alloc(u8, opad * (k / nvfp4_df.block_size));
++        defer x.gpa.free(tiles);
++        cuda.nvfp4.packScales(tiles, scales, n, k);
++        // Both uploads register their DeviceBuffer in `x.buffers` before returning, so `errdefer x.deinit()` cleans up on any failure.
++        const words_ptr = try x.upload(std.mem.sliceAsBytes(words));
++        const scales_ptr = try x.upload(tiles);
++        return cuda.nvfp4.weight(words_ptr, scales_ptr, gs, n, k);
++    }
++
+     pub fn init(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.Stream, target: *const wts.Weights, tk: *const mm.Kernels, context: usize, dir: []const u8) !*Drafter {
+         const info = try admit(gpa, io, dir);
+         const env_block: ?[]const u8 = if (std.c.getenv("TF_INKLING2_DRAFT_BLOCK")) |v| std.mem.span(v) else null;
+         const env_max_s: ?[]const u8 = if (std.c.getenv("TF_INKLING2_DRAFT_BLOCK_MAX_STREAMS")) |v| std.mem.span(v) else null;
++        const env_nvfp4: ?[]const u8 = if (std.c.getenv("TF_INKLING2_DFLASH2_NVFP4")) |v| std.mem.span(v) else null;
++        const env_nvfp4_fc: ?[]const u8 = if (std.c.getenv("TF_INKLING2_DFLASH2_NVFP4_FC")) |v| std.mem.span(v) else null;
++        const env_lowsync: ?[]const u8 = if (std.c.getenv("TF_INKLING2_SEMIAR_LOWSYNC")) |v| std.mem.span(v) else null;
++        const nvfp4_on = nvfp4_df.nvfp4Enabled(env_nvfp4);
++        const nvfp4_fc_on = nvfp4_df.nvfp4FcEnabled(env_nvfp4, env_nvfp4_fc);
++        const lowsync_on = nvfp4_df.lowSyncEnabled(info.semiar, env_lowsync);
+         var block_cap: usize = block;
+         var b16_max_streams: usize = 0;
+         var semi_pol: semiar.Policy = .{};
+@@ -508,6 +569,9 @@ pub const Drafter = struct {
+             .target_eps = c.text.eps,
+             .semiar = info.semiar,
+             .semiar_policy = semi_pol,
++            .nvfp4_backbone = nvfp4_on,
++            .nvfp4_fc = nvfp4_fc_on,
++            .semiar_lowsync = lowsync_on,
+             .block_cap = block_cap,
+             .b16_max_streams = b16_max_streams,
+             .max_rows_alloc = max_rows_alloc,
+@@ -522,12 +586,17 @@ pub const Drafter = struct {
+         try x.loadWeights(&ck);
+         if (layers8On()) {
+             for (&x.layers) |*l| {
+-                inline for (.{ "qkv", "o", "gu", "down", "a_proj", "m_proj" }) |f| @field(l, f) = try x.fp8Of(@field(l, f));
++                if (!x.nvfp4_backbone) {
++                    inline for (.{ "qkv", "o", "gu", "down" }) |f| @field(l, f) = try x.fp8Of(@field(l, f));
++                }
++                inline for (.{ "a_proj", "m_proj" }) |f| @field(l, f) = try x.fp8Of(@field(l, f));
++            }
++            if (!x.nvfp4_fc) {
++                if (x.tok_proj) |tp| x.tok_proj = try x.fp8OfAllowZero(tp);
+             }
+-            if (x.tok_proj) |tp| x.tok_proj = try x.fp8OfAllowZero(tp);
+         }
+         if (ingest8On()) {
+-            x.fc = try x.fp8Of(x.fc);
++            if (!x.nvfp4_fc) x.fc = try x.fp8Of(x.fc);
+             for (&x.layers) |*l| l.kv = try x.fp8Of(l.kv);
+         }
+         if (hotvocabOn()) {
+@@ -646,13 +715,7 @@ pub const Drafter = struct {
+         try cuda.memory.download(x.d, amax.ptr, std.mem.asBytes(&bits));
+         const m: f32 = @bitCast(bits);
+         if (!(m > 0) or !std.math.isFinite(m)) return error.DFlash2WeightRange;
+-        const gs: f32 = m / (6.0 * 448.0);
+-        var e4: [127]f32 = undefined; // e4m3's non-negative values by code
+-        for (&e4, 0..) |*v, c| {
+-            const ex: i32 = @intCast(c >> 3);
+-            const mant: f32 = @floatFromInt(c & 7);
+-            v.* = if (ex == 0) mant / 8.0 * std.math.pow(f32, 2, -6) else (1.0 + mant / 8.0) * std.math.pow(f32, 2, @floatFromInt(ex - 7));
+-        }
++        const gs: f32 = m / (nvfp4_df.e2m1_max * nvfp4_df.e4m3_max);
+         const codes = try x.gpa.alloc(u8, n * k / 2);
+         defer x.gpa.free(codes);
+         const scales = try x.gpa.alloc(u8, n * k / 16);
+@@ -675,32 +738,7 @@ pub const Drafter = struct {
+                 if (sr >= s_end) break;
+                 const r = at;
+                 const src = rows[(sr - t * 64) * k ..][0..k];
+-                for (0..k / 16) |b| {
+-                    var bmax: f32 = 0;
+-                    for (src[b * 16 ..][0..16]) |h| bmax = @max(bmax, @abs(bf32(h)));
+-                    const want = bmax / 6.0 / gs;
+-                    // the nearest e4m3 code: the first value at or past `want`, or the one below it
+-                    var lo: usize = 0;
+-                    var hi: usize = e4.len - 1;
+-                    while (lo < hi) {
+-                        const mid = (lo + hi) / 2;
+-                        if (e4[mid] < want) lo = mid + 1 else hi = mid;
+-                    }
+-                    const sc: usize = if (lo > 0 and want - e4[lo - 1] <= e4[lo] - want) lo - 1 else lo;
+-                    scales[r * (k / 16) + b] = @intCast(sc);
+-                    const step = e4[sc] * gs;
+-                    for (0..8) |q| {
+-                        var byte: u8 = 0;
+-                        for (0..2) |h| {
+-                            const val = bf32(src[b * 16 + 2 * q + h]);
+-                            const mag = if (step > 0) @abs(val) / step else 0;
+-                            const idx: u8 = if (mag < 0.25) 0 else if (mag < 0.75) 1 else if (mag < 1.25) 2 else if (mag < 1.75) 3 else if (mag < 2.5) 4 else if (mag < 3.5) 5 else if (mag < 5.0) 6 else 7;
+-                            const nib: u8 = idx | (if (val < 0 and idx != 0) @as(u8, 8) else 0);
+-                            byte |= nib << @intCast(4 * h);
+-                        }
+-                        codes[(r * k + b * 16) / 2 + q] = byte;
+-                    }
+-                }
++                nvfp4_df.quantizeRowBf16(src, gs, codes[r * (k / 2) ..][0 .. k / 2], scales[r * (k / 16) ..][0 .. k / 16]);
+             }
+         }
+         if (at != n) return error.DFlash2WeightRange;
+@@ -798,11 +836,21 @@ pub const Drafter = struct {
+             const v = try layerTensor(ck, i, "self_attn.v_proj.weight", &.{ kv_width, H });
+             const g = try layerTensor(ck, i, "mlp.gate_proj.weight", &.{ inter, H });
+             const u = try layerTensor(ck, i, "mlp.up_proj.weight", &.{ inter, H });
+-            l.qkv = try x.pack(&.{ q, k, v });
+-            l.kv = try x.pack(&.{ k, v });
+-            l.o = try x.pack(&.{try layerTensor(ck, i, "self_attn.o_proj.weight", &.{ H, q_width })});
+-            l.gu = try x.pack(&.{ g, u });
+-            l.down = try x.pack(&.{try layerTensor(ck, i, "mlp.down_proj.weight", &.{ H, inter })});
++            const o_t = try layerTensor(ck, i, "self_attn.o_proj.weight", &.{ H, q_width });
++            const d_t = try layerTensor(ck, i, "mlp.down_proj.weight", &.{ H, inter });
++            if (x.nvfp4_backbone) {
++                l.qkv = try x.packNvfp4(&.{ q, k, v }, false);
++                l.kv = try x.pack(&.{ k, v });
++                l.o = try x.packNvfp4(&.{o_t}, false);
++                l.gu = try x.packNvfp4(&.{ g, u }, false);
++                l.down = try x.packNvfp4(&.{d_t}, false);
++            } else {
++                l.qkv = try x.pack(&.{ q, k, v });
++                l.kv = try x.pack(&.{ k, v });
++                l.o = try x.pack(&.{o_t});
++                l.gu = try x.pack(&.{ g, u });
++                l.down = try x.pack(&.{d_t});
++            }
+             l.a_proj = try x.pack(&.{try layerTensor(ck, i, "attention_conv.kernel_projection.weight", &.{ dyn_width, H })});
+             l.m_proj = try x.pack(&.{try layerTensor(ck, i, "mlp_conv.kernel_projection.weight", &.{ dyn_width, H })});
+             l.in_norm = try x.upload((try layerTensor(ck, i, "input_layernorm.weight", &.{H})).bytes);
+@@ -813,7 +861,8 @@ pub const Drafter = struct {
+             l.m_base = try x.upload((try layerTensor(ck, i, "mlp_conv.base_kernel", &.{ 2, 2, H })).bytes);
+             ck.release();
+         }
+-        x.fc = try x.pack(&.{try get(ck, "fc.weight", &.{ H, taps.len * H })});
++        const fc_t = try get(ck, "fc.weight", &.{ H, taps.len * H });
++        x.fc = if (x.nvfp4_fc) try x.packNvfp4(&.{fc_t}, false) else try x.pack(&.{fc_t});
+         x.hproj = try x.pack(&.{try get(ck, "candidate_selector.hidden_projection.weight", &.{ rank, H })});
+         x.hnorm = try x.upload((try get(ck, "hidden_norm.weight", &.{H})).bytes);
+         x.norm = try x.upload((try get(ck, "norm.weight", &.{H})).bytes);
+@@ -823,7 +872,8 @@ pub const Drafter = struct {
+         const succ = try get(ck, "candidate_selector.successor_codebook", &.{ book_rows, rank });
+         x.succ = try x.upload(succ.bytes[0 .. x.vocab * rank * 2]);
+         if (x.semiar) {
+-            x.tok_proj = try x.pack(&.{try get(ck, "tok_injector.tok_proj.weight", &.{ H, H })});
++            const tp_t = try get(ck, "tok_injector.tok_proj.weight", &.{ H, H });
++            x.tok_proj = if (x.nvfp4_fc) try x.packNvfp4(&.{tp_t}, true) else try x.pack(&.{tp_t});
+             x.tok_gate = try x.upload((try get(ck, "tok_injector.tok_gate", &.{H})).bytes);
+             x.mask_gate = try x.upload((try get(ck, "tok_injector.mask_gate", &.{H})).bytes);
+         }
+@@ -881,6 +931,13 @@ pub const Drafter = struct {
+             const mask_id = [1]i32{@intCast(mask_token)};
+             try cuda.copy_source.enqueue(x.d, x.semi_cids, std.mem.asBytes(&mask_id), x.s);
+             try ops.embed(&x.tk.ops, x.s, x.semi_cids, 1, x.target.embed, x.target.embed_norm, x.mask_emb, H, x.target_eps);
++            if (x.semiar_lowsync) {
++                x.semi_hdr = try x.alloc(nvfp4_df.SemiPinLayout.hdr_bytes);
++                // Its custody record is reserved here, before any asynchronous use: a teardown that cannot prove
++                // completion hands the pin to the quarantine without allocating. A failed event frees the idle pin.
++                x.semi_pin = try cuda.copy_source.Buffer.alloc(x.d, nvfp4_df.SemiPinLayout.total_bytes);
++                (&x.semi_pin.?).stage.ev = try cuda.Event.init(x.d, false);
++            }
+         }
+         var part: usize = 0;
+         const b16_s_max = if (!x.semiar and x.block_cap == max_block) @min(max_batch, x.b16_max_streams) else 0;
+@@ -925,6 +982,10 @@ pub const Drafter = struct {
+             e.deinit();
+             g.* = null;
+         };
++        // An idle or drained pin is freed; one whose wait fails goes to the record reserved at allocation, never freed.
++        if (x.semi_pin) |*pin| pin.free();
++        x.semi_pin = null;
++        x.semi_pending_n = 0;
+         var lit = x.lanes.valueIterator();
+         while (lit.next()) |l| l.suffix.deinit(x.gpa);
+         x.lanes.deinit(x.gpa);
+@@ -1016,6 +1077,9 @@ pub const Drafter = struct {
+ 
+     fn releaseFn(ptr: *anyopaque, s: *Stream) void {
+         const x = self(ptr);
++        for (0..x.semi_pending_n) |idx| {
++            if (x.semi_pending_streams[idx] == s) x.semi_pending_streams[idx] = null;
++        }
+         if (x.lanes.fetchRemove(s)) |entry| {
+             var l = entry.value;
+             l.suffix.deinit(x.gpa);
+@@ -1023,9 +1087,67 @@ pub const Drafter = struct {
+         }
+     }
+ 
++    fn waitSemiPin(x: *Drafter) !void {
++        const pin = &x.semi_pin.?;
++        if (!pin.stage.pending) return;
++        const by_event = pin.stage.event_valid;
++        try pin.wait();
++        if (!by_event) x.synced = true;
++    }
++
++    fn completeSemiPending(x: *Drafter) !void {
++        const n = x.semi_pending_n;
++        if (n == 0) return;
++        const pass_idx = x.semi_pending_pass;
++        try x.waitSemiPin();
++        x.semi_pending_n = 0;
++        const hdr = x.semi_pin.?.slice(u32);
++        for (0..n) |idx| {
++            const st = x.semi_pending_streams[idx] orelse continue;
++            x.semi_pending_streams[idx] = null;
++            if (x.lanes.getPtr(st)) |pl| {
++                nvfp4_df.unpackPassHeader(hdr[idx * nvfp4_df.hdr_words_per_stream ..], pass_idx, semiar_max_block, &pl.walk);
++                pl.hdr_loaded = true;
++            }
++        }
++    }
++
++    /// Wait for any prior async H2D/D2H on `x.semi_pin` before writing new H2D metadata into it, then mark it in
++    /// use. Every pass finishes with `queueSemiHdrD2H`, which records the pin's event on `x.s` strictly AFTER
++    /// all H2D reads, pass kernels, and the D2H write, guaranteeing FIFO stream ordering before reuse.
++    fn beginSemiPinUpload(x: *Drafter) !void {
++        try x.waitSemiPin();
++        try x.semi_pin.?.mark(x.s);
++    }
++
++    fn pinUpload(x: *Drafter, dst: u64, off: usize, bytes: []const u8) !void {
++        if (bytes.len == 0) return;
++        const pin = x.semi_pin.?;
++        std.debug.assert(pin.stage.pending and !pin.stage.event_valid);
++        std.debug.assert(off + bytes.len <= pin.bytes.len);
++        @memcpy(pin.bytes[off..][0..bytes.len], bytes);
++        try x.d.check(x.d.api.cuMemcpyHtoDAsync_v2(dst, pin.bytes[off..].ptr, bytes.len, x.s.handle), "cuMemcpyHtoDAsync");
++    }
++
++    fn queueSemiHdrD2H(x: *Drafter, count: usize) !void {
++        const pin = &x.semi_pin.?;
++        const nbytes = count * nvfp4_df.hdr_bytes_per_stream;
++        std.debug.assert(nbytes <= nvfp4_df.SemiPinLayout.hdr_bytes);
++        try pin.mark(x.s); // in use from before the copy is issued: a failed record leaves the stream's wait
++        try x.d.check(x.d.api.cuMemcpyDtoHAsync_v2(pin.bytes.ptr, x.semi_hdr, nbytes, x.s.handle), "cuMemcpyDtoHAsync");
++        try pin.stage.issued(x.d, x.s);
++    }
++
+     /// The stream's last walk on the host (one sync per round, then a small read).
+     fn fetch(x: *Drafter, l: *LaneState) !void {
+         if (l.fetched) return;
++        if (x.semi_pending_n > 0) try x.completeSemiPending();
++        if (l.hdr_loaded and !l.bv) {
++            for (0..l.held) |i| if (l.walk[1 + i] >= x.vocab) return error.DraftNonfinite;
++            l.fetched = true;
++            x.maybeSplice(l);
++            return;
++        }
+         if (!x.synced) {
+             try x.s.synchronize();
+             x.synced = true;
+@@ -1215,6 +1337,13 @@ pub const Drafter = struct {
+ 
+     fn absorbFn(ptr: *anyopaque, items: []const dr.Absorb) anyerror!void {
+         const x = self(ptr);
++        if (x.semi_pending_n > 0) {
++            for (items) |item| {
++                for (0..x.semi_pending_n) |idx| {
++                    if (x.semi_pending_streams[idx] == item.stream) x.semi_pending_streams[idx] = null;
++                }
++            }
++        }
+         const trace = std.c.getenv("TF_INKLING2_DRAFT_TRACE") != null;
+         var t0: platform.c.timespec = undefined;
+         var traced_rows: usize = 0;
+@@ -1254,6 +1383,7 @@ pub const Drafter = struct {
+                 l.end = item_end;
+                 l.held = 0;
+                 l.fetched = false;
++                l.hdr_loaded = false;
+                 l.suffix_synced = false;
+                 l.suffix_hit = false;
+                 l.suffix_wide = false;
+@@ -1285,6 +1415,7 @@ pub const Drafter = struct {
+                     l.end = item_end;
+                     l.held = 0;
+                     l.fetched = false;
++                    l.hdr_loaded = false;
+                     l.suffix_synced = false;
+                     l.suffix_hit = false;
+                     l.suffix_wide = false;
+@@ -1302,6 +1433,7 @@ pub const Drafter = struct {
+                 l.end = item_end;
+                 l.held = 0;
+                 l.fetched = false;
++                l.hdr_loaded = false;
+                 l.suffix_synced = false;
+                 l.suffix_hit = false;
+                 l.suffix_wide = false;
+@@ -1321,8 +1453,10 @@ pub const Drafter = struct {
+             l.end = item_end; // rows past a rewound end are rewritten in place
+             l.held = 0;
+             l.fetched = false;
++            l.hdr_loaded = false;
+             l.suffix_synced = false;
+             l.suffix_hit = false;
++            l.suffix_wide = false;
+             l.suffix_spliced = false;
+         }
+         if (trace and traced_rows > 0) try traceAbsorb(x, items.len, traced_rows, any_prompt, t0);
+@@ -1528,9 +1662,13 @@ pub const Drafter = struct {
+                     &l.suffix_chances,
+                 ) else suffix_mod.OverrideResult{};
+                 if (ov.valid > 0) {
++                    for (0..x.semi_pending_n) |idx| {
++                        if (x.semi_pending_streams[idx] == item.stream) x.semi_pending_streams[idx] = null;
++                    }
+                     l.anchor = anchor;
+                     l.held = @intCast(if (ov.wide or x.semiar) ov.valid else base_held);
+                     l.fetched = true;
++                    l.hdr_loaded = false;
+                     l.bv = false;
+                     l.bv_stats = false;
+                     l.suffix_hit = true;
+@@ -1630,6 +1768,7 @@ pub const Drafter = struct {
+             a.add(if (keyed) x.keys else @as(u64, 0));
+             a.add(@as(i32, semiar_max_block));
+             a.add(@as(i32, 0));
++            a.add(x.semi_hdr);
+             try go(x.k.select_semiar, x.s, .{ .x = @intCast(S) }, 256, &a);
+         }
+     }
+@@ -1752,6 +1891,7 @@ pub const Drafter = struct {
+             a.add(if (keyed) x.keys else @as(u64, 0));
+             a.add(@as(i32, semiar_max_block));
+             a.add(@as(i32, @intCast(pass_idx)));
++            a.add(x.semi_hdr);
+             try go(x.k.select_semiar, x.s, .{ .x = @intCast(S) }, 256, &a);
+         }
+     }
+@@ -1807,6 +1947,15 @@ pub const Drafter = struct {
+         const S = items.len;
+         const M0 = S * block;
+         if (S * 2 * block > x.max_rows_alloc) return error.DraftDepth;
++        if (x.semi_pending_n > 0) try x.completeSemiPending();
++        const L = nvfp4_df.SemiPinLayout;
++        comptime {
++            std.debug.assert(L.total_bytes <= 4096);
++            std.debug.assert(max_rows * @sizeOf(i32) <= L.bpos_off - L.cids_off);
++            std.debug.assert(max_rows_cap * @sizeOf(i32) <= L.rings_off - L.bpos_off);
++            std.debug.assert(max_batch * @sizeOf(u64) <= L.starts_off - L.rings_off);
++            std.debug.assert(max_batch * @sizeOf(DraftKey) <= L.total_bytes - L.keys_off);
++        }
+         var ids: [max_rows]i32 = undefined;
+         var bpos: [max_rows_cap]i32 = undefined;
+         var rings: [max_batch]u64 = undefined;
+@@ -1839,6 +1988,7 @@ pub const Drafter = struct {
+             l.anchor = anchor;
+             l.block_used = semiar_max_block;
+             l.fetched = false;
++            l.hdr_loaded = false;
+             l.bv = false;
+             if (keyedOn()) if (cuda.sample.ruleFor(item.sampling)) |r| {
+                 keys[s] = .{ .seed = r.seed, .inv_t = r.inv_t, .pos = @intCast(item.position) };
+@@ -1858,36 +2008,72 @@ pub const Drafter = struct {
+             l.holds += 1;
+         }
+         // --- Pass 0 (1x8, D_0) ---
+-        try cuda.copy_source.enqueue(x.d, x.ids, std.mem.sliceAsBytes(ids[0..M0]), x.s);
+-        try cuda.copy_source.enqueue(x.d, x.bpos, std.mem.sliceAsBytes(bpos[0..M0]), x.s);
+-        try cuda.copy_source.enqueue(x.d, x.rings, std.mem.sliceAsBytes(rings[0..S]), x.s);
+-        try cuda.copy_source.enqueue(x.d, x.starts, std.mem.sliceAsBytes(starts[0..S]), x.s);
+-        try cuda.copy_source.enqueue(x.d, x.froms, std.mem.sliceAsBytes(froms[0..S]), x.s);
+-        try cuda.copy_source.enqueue(x.d, x.walks, std.mem.sliceAsBytes(walks[0..S]), x.s);
+-        if (keyed) try cuda.copy_source.enqueue(x.d, x.keys, std.mem.sliceAsBytes(keys[0..S]), x.s);
++        var keys_on_gpu = keyed;
++        if (x.semiar_lowsync) {
++            try x.beginSemiPinUpload();
++            try x.pinUpload(x.ids, L.cids_off, std.mem.sliceAsBytes(ids[0..M0]));
++            try x.pinUpload(x.bpos, L.bpos_off, std.mem.sliceAsBytes(bpos[0..M0]));
++            try x.pinUpload(x.rings, L.rings_off, std.mem.sliceAsBytes(rings[0..S]));
++            try x.pinUpload(x.starts, L.starts_off, std.mem.sliceAsBytes(starts[0..S]));
++            try x.pinUpload(x.froms, L.froms_off, std.mem.sliceAsBytes(froms[0..S]));
++            try x.pinUpload(x.walks, L.walks_off, std.mem.sliceAsBytes(walks[0..S]));
++            if (keyed) try x.pinUpload(x.keys, L.keys_off, std.mem.sliceAsBytes(keys[0..S]));
++        } else {
++            try cuda.copy_source.enqueue(x.d, x.ids, std.mem.sliceAsBytes(ids[0..M0]), x.s);
++            try cuda.copy_source.enqueue(x.d, x.bpos, std.mem.sliceAsBytes(bpos[0..M0]), x.s);
++            try cuda.copy_source.enqueue(x.d, x.rings, std.mem.sliceAsBytes(rings[0..S]), x.s);
++            try cuda.copy_source.enqueue(x.d, x.starts, std.mem.sliceAsBytes(starts[0..S]), x.s);
++            try cuda.copy_source.enqueue(x.d, x.froms, std.mem.sliceAsBytes(froms[0..S]), x.s);
++            try cuda.copy_source.enqueue(x.d, x.walks, std.mem.sliceAsBytes(walks[0..S]), x.s);
++            if (keyed) try cuda.copy_source.enqueue(x.d, x.keys, std.mem.sliceAsBytes(keys[0..S]), x.s);
++        }
+         x.synced = false;
+         try x.launchSemiarPass0(S, keyed);
+ 
+-        // Sync Pass 0, download 48 u32 (192 B/stream) of tokens+chances, decide which streams fire Pass 1.
+-        try x.s.synchronize();
+-        x.synced = true;
+         var act1: [max_batch]usize = undefined;
+         var s1: usize = 0;
+-        for (0..S) |s| {
+-            const l = states[s];
+-            const sl = &x.slots.items[l.slot];
+-            try cuda.memory.download(x.d, sl.walk, std.mem.sliceAsBytes(l.walk[0 .. 2 * semiar_max_block]));
+-            const h0 = @min(depths[s], @as(u32, depth));
+-            for (0..h0) |i| if (l.walk[1 + i] >= x.vocab) return error.DraftNonfinite;
+-            l.held = h0;
+-            l.fetched = !l.bv;
+-            var p0: [depth]f32 = undefined;
+-            for (0..depth) |i| p0[i] = @bitCast(l.walk[semiar_max_block + 1 + i]);
+-            if (semiar.shouldContinuePass1(eff_blocks, depths[s], &p0, x.semiar_policy.tau1)) {
+-                act1[s1] = s;
+-                s1 += 1;
+-            } else if (l.fetched) {
+-                x.maybeSplice(l);
++        if (x.semiar_lowsync) {
++            // Single narrow 64 B/stream async D2H into pinned scratch + dedicated pass event sync (zero stream sync / pageable bounce).
++            try x.queueSemiHdrD2H(S);
++            try x.waitSemiPin();
++            const hdr = x.semi_pin.?.slice(u32);
++            for (0..S) |s| {
++                const l = states[s];
++                nvfp4_df.unpackPassHeader(hdr[s * nvfp4_df.hdr_words_per_stream ..], 0, semiar_max_block, &l.walk);
++                const h0 = @min(depths[s], @as(u32, depth));
++                for (0..h0) |i| if (l.walk[1 + i] >= x.vocab) return error.DraftNonfinite;
++                l.held = h0;
++                l.hdr_loaded = true;
++                l.fetched = !l.bv;
++                var p0: [depth]f32 = undefined;
++                for (0..depth) |i| p0[i] = @bitCast(l.walk[semiar_max_block + 1 + i]);
++                if (semiar.shouldContinuePass1(eff_blocks, depths[s], &p0, x.semiar_policy.tau1)) {
++                    act1[s1] = s;
++                    s1 += 1;
++                } else if (l.fetched) {
++                    x.maybeSplice(l);
++                }
++            }
++        } else {
++            // Legacy sync Pass 0, download 48 u32 (192 B/stream) of tokens+chances, decide which streams fire Pass 1.
++            try x.s.synchronize();
++            x.synced = true;
++            for (0..S) |s| {
++                const l = states[s];
++                const sl = &x.slots.items[l.slot];
++                try cuda.memory.download(x.d, sl.walk, std.mem.sliceAsBytes(l.walk[0 .. 2 * semiar_max_block]));
++                const h0 = @min(depths[s], @as(u32, depth));
++                for (0..h0) |i| if (l.walk[1 + i] >= x.vocab) return error.DraftNonfinite;
++                l.held = h0;
++                l.fetched = !l.bv;
++                var p0: [depth]f32 = undefined;
++                for (0..depth) |i| p0[i] = @bitCast(l.walk[semiar_max_block + 1 + i]);
++                if (semiar.shouldContinuePass1(eff_blocks, depths[s], &p0, x.semiar_policy.tau1)) {
++                    act1[s1] = s;
++                    s1 += 1;
++                } else if (l.fetched) {
++                    x.maybeSplice(l);
++                }
+             }
+         }
+         if (s1 > 0) {
+@@ -1900,7 +2086,10 @@ pub const Drafter = struct {
+             var ss_act: [max_batch]u64 = undefined;
+             var k_act: [max_batch]DraftKey = @splat(.{ .seed = 0, .inv_t = 0, .pos = 0 });
+             var keyed1 = false;
++            // `act1` is strictly increasing in `0..S`, so `s1 == S` iff `act1[idx] == idx` for all idx (Pass 0 device tables match).
++            const uncomp1 = nvfp4_df.isUncompacted(S, s1);
+             for (act1[0..s1], 0..) |orig, idx| {
++                if (uncomp1) std.debug.assert(orig == idx);
+                 const l = states[orig];
+                 const sl = &x.slots.items[l.slot];
+                 for (0..block) |t| cids[idx * block + t] = @intCast(l.walk[t]);
+@@ -1913,47 +2102,100 @@ pub const Drafter = struct {
+                 k_act[idx] = keys[orig];
+                 if (k_act[idx].inv_t > 0.0) keyed1 = true;
+             }
+-            try cuda.copy_source.enqueue(x.d, x.semi_cids, std.mem.sliceAsBytes(cids[0 .. s1 * block]), x.s);
+-            try cuda.copy_source.enqueue(x.d, x.bpos, std.mem.sliceAsBytes(bpos[0 .. s1 * 2 * block]), x.s);
+-            try cuda.copy_source.enqueue(x.d, x.rings, std.mem.sliceAsBytes(r_act[0..s1]), x.s);
+-            try cuda.copy_source.enqueue(x.d, x.starts, std.mem.sliceAsBytes(st_act[0..s1]), x.s);
+-            try cuda.copy_source.enqueue(x.d, x.froms, std.mem.sliceAsBytes(fr_act[0..s1]), x.s);
+-            try cuda.copy_source.enqueue(x.d, x.walks, std.mem.sliceAsBytes(wk_act[0..s1]), x.s);
+-            try cuda.copy_source.enqueue(x.d, x.semi_states, std.mem.sliceAsBytes(ss_act[0..s1]), x.s);
+-            if (keyed1) try cuda.copy_source.enqueue(x.d, x.keys, std.mem.sliceAsBytes(k_act[0..s1]), x.s);
++            if (x.semiar_lowsync) {
++                try x.beginSemiPinUpload();
++                try x.pinUpload(x.semi_cids, L.cids_off, std.mem.sliceAsBytes(cids[0 .. s1 * block]));
++                try x.pinUpload(x.bpos, L.bpos_off, std.mem.sliceAsBytes(bpos[0 .. s1 * 2 * block]));
++                try x.pinUpload(x.semi_states, L.states_off, std.mem.sliceAsBytes(ss_act[0..s1]));
++                if (!uncomp1) {
++                    try x.pinUpload(x.rings, L.rings_off, std.mem.sliceAsBytes(r_act[0..s1]));
++                    try x.pinUpload(x.starts, L.starts_off, std.mem.sliceAsBytes(st_act[0..s1]));
++                    try x.pinUpload(x.froms, L.froms_off, std.mem.sliceAsBytes(fr_act[0..s1]));
++                    try x.pinUpload(x.walks, L.walks_off, std.mem.sliceAsBytes(wk_act[0..s1]));
++                    keys_on_gpu = false;
++                }
++                if (keyed1 and !keys_on_gpu) {
++                    try x.pinUpload(x.keys, L.keys_off, std.mem.sliceAsBytes(k_act[0..s1]));
++                    keys_on_gpu = true;
++                }
++            } else {
++                try cuda.copy_source.enqueue(x.d, x.semi_cids, std.mem.sliceAsBytes(cids[0 .. s1 * block]), x.s);
++                try cuda.copy_source.enqueue(x.d, x.bpos, std.mem.sliceAsBytes(bpos[0 .. s1 * 2 * block]), x.s);
++                try cuda.copy_source.enqueue(x.d, x.rings, std.mem.sliceAsBytes(r_act[0..s1]), x.s);
++                try cuda.copy_source.enqueue(x.d, x.starts, std.mem.sliceAsBytes(st_act[0..s1]), x.s);
++                try cuda.copy_source.enqueue(x.d, x.froms, std.mem.sliceAsBytes(fr_act[0..s1]), x.s);
++                try cuda.copy_source.enqueue(x.d, x.walks, std.mem.sliceAsBytes(wk_act[0..s1]), x.s);
++                try cuda.copy_source.enqueue(x.d, x.semi_states, std.mem.sliceAsBytes(ss_act[0..s1]), x.s);
++                if (keyed1) try cuda.copy_source.enqueue(x.d, x.keys, std.mem.sliceAsBytes(k_act[0..s1]), x.s);
++            }
+             x.synced = false;
+             try x.launchSemiarNext(s1, keyed1, 1);
+             for (act1[0..s1]) |orig| {
+                 states[orig].held = @min(depths[orig], @as(u32, max_depth));
+                 states[orig].fetched = false;
++                states[orig].hdr_loaded = false;
++            }
++            if (x.semiar_lowsync) {
++                try x.queueSemiHdrD2H(s1);
++                if (eff_blocks == 2) {
++                    x.semi_pending_pass = 1;
++                    x.semi_pending_n = s1;
++                    for (act1[0..s1], 0..) |orig, idx| x.semi_pending_streams[idx] = items[orig].stream;
++                }
+             }
+ 
+             if (eff_blocks >= 3) {
+-                try x.s.synchronize();
+-                x.synced = true;
+                 var act2: [max_batch]usize = undefined;
+                 var s2: usize = 0;
+-                for (act1[0..s1]) |orig| {
+-                    const l = states[orig];
+-                    const sl = &x.slots.items[l.slot];
+-                    try cuda.memory.download(x.d, sl.walk, std.mem.sliceAsBytes(l.walk[0 .. 2 * semiar_max_block]));
+-                    for (depth..l.held) |i| if (l.walk[1 + i] >= x.vocab) return error.DraftNonfinite;
+-                    l.fetched = !l.bv;
+-                    var p0: [depth]f32 = undefined;
+-                    var p1: [block]f32 = undefined;
+-                    for (0..depth) |i| p0[i] = @bitCast(l.walk[semiar_max_block + 1 + i]);
+-                    for (0..block) |i| p1[i] = @bitCast(l.walk[semiar_max_block + 1 + depth + i]);
+-                    if (semiar.shouldContinuePass2(eff_blocks, depths[orig], &p0, &p1, x.semiar_policy.tau2)) {
+-                        act2[s2] = orig;
+-                        s2 += 1;
+-                    } else if (l.fetched) {
+-                        x.maybeSplice(l);
++                if (x.semiar_lowsync) {
++                    try x.waitSemiPin();
++                    const hdr = x.semi_pin.?.slice(u32);
++                    for (act1[0..s1], 0..) |orig, idx| {
++                        const l = states[orig];
++                        nvfp4_df.unpackPassHeader(hdr[idx * nvfp4_df.hdr_words_per_stream ..], 1, semiar_max_block, &l.walk);
++                        for (depth..l.held) |i| if (l.walk[1 + i] >= x.vocab) return error.DraftNonfinite;
++                        l.hdr_loaded = true;
++                        l.fetched = !l.bv;
++                        var p0: [depth]f32 = undefined;
++                        var p1: [block]f32 = undefined;
++                        for (0..depth) |i| p0[i] = @bitCast(l.walk[semiar_max_block + 1 + i]);
++                        for (0..block) |i| p1[i] = @bitCast(l.walk[semiar_max_block + 1 + depth + i]);
++                        if (semiar.shouldContinuePass2(eff_blocks, depths[orig], &p0, &p1, x.semiar_policy.tau2)) {
++                            act2[s2] = orig;
++                            s2 += 1;
++                        } else if (l.fetched) {
++                            x.maybeSplice(l);
++                        }
++                    }
++                } else {
++                    try x.s.synchronize();
++                    x.synced = true;
++                    for (act1[0..s1]) |orig| {
++                        const l = states[orig];
++                        const sl = &x.slots.items[l.slot];
++                        try cuda.memory.download(x.d, sl.walk, std.mem.sliceAsBytes(l.walk[0 .. 2 * semiar_max_block]));
++                        for (depth..l.held) |i| if (l.walk[1 + i] >= x.vocab) return error.DraftNonfinite;
++                        l.fetched = !l.bv;
++                        var p0: [depth]f32 = undefined;
++                        var p1: [block]f32 = undefined;
++                        for (0..depth) |i| p0[i] = @bitCast(l.walk[semiar_max_block + 1 + i]);
++                        for (0..block) |i| p1[i] = @bitCast(l.walk[semiar_max_block + 1 + depth + i]);
++                        if (semiar.shouldContinuePass2(eff_blocks, depths[orig], &p0, &p1, x.semiar_policy.tau2)) {
++                            act2[s2] = orig;
++                            s2 += 1;
++                        } else if (l.fetched) {
++                            x.maybeSplice(l);
++                        }
+                     }
+                 }
+                 if (s2 > 0) {
+                     // --- Pass 2 ([C_1, D_2], compacted to s2 active streams) ---
+                     var keyed2 = false;
++                    // `act2` is a subsequence of `act1` in order, so `s2 == s1` iff `act2[idx] == act1[idx]` for all idx
++                    // (device tables already hold `act1[0..s1]` — either from Pass 0 when `uncomp1` or from Pass 1).
++                    const uncomp2 = nvfp4_df.isUncompacted(s1, s2);
+                     for (act2[0..s2], 0..) |orig, idx| {
++                        if (uncomp2) std.debug.assert(orig == act1[idx]);
+                         const l = states[orig];
+                         const sl = &x.slots.items[l.slot];
+                         for (0..block) |t| cids[idx * block + t] = @intCast(l.walk[block + t]);
+@@ -1966,29 +2208,50 @@ pub const Drafter = struct {
+                         k_act[idx] = keys[orig];
+                         if (k_act[idx].inv_t > 0.0) keyed2 = true;
+                     }
+-                    try cuda.copy_source.enqueue(x.d, x.semi_cids, std.mem.sliceAsBytes(cids[0 .. s2 * block]), x.s);
+-                    try cuda.copy_source.enqueue(x.d, x.bpos, std.mem.sliceAsBytes(bpos[0 .. s2 * 2 * block]), x.s);
+-                    try cuda.copy_source.enqueue(x.d, x.rings, std.mem.sliceAsBytes(r_act[0..s2]), x.s);
+-                    try cuda.copy_source.enqueue(x.d, x.starts, std.mem.sliceAsBytes(st_act[0..s2]), x.s);
+-                    try cuda.copy_source.enqueue(x.d, x.froms, std.mem.sliceAsBytes(fr_act[0..s2]), x.s);
+-                    try cuda.copy_source.enqueue(x.d, x.walks, std.mem.sliceAsBytes(wk_act[0..s2]), x.s);
+-                    try cuda.copy_source.enqueue(x.d, x.semi_states, std.mem.sliceAsBytes(ss_act[0..s2]), x.s);
+-                    if (keyed2) try cuda.copy_source.enqueue(x.d, x.keys, std.mem.sliceAsBytes(k_act[0..s2]), x.s);
++                    if (x.semiar_lowsync) {
++                        try x.beginSemiPinUpload();
++                        try x.pinUpload(x.semi_cids, L.cids_off, std.mem.sliceAsBytes(cids[0 .. s2 * block]));
++                        try x.pinUpload(x.bpos, L.bpos_off, std.mem.sliceAsBytes(bpos[0 .. s2 * 2 * block]));
++                        if (!uncomp2) {
++                            try x.pinUpload(x.rings, L.rings_off, std.mem.sliceAsBytes(r_act[0..s2]));
++                            try x.pinUpload(x.starts, L.starts_off, std.mem.sliceAsBytes(st_act[0..s2]));
++                            try x.pinUpload(x.froms, L.froms_off, std.mem.sliceAsBytes(fr_act[0..s2]));
++                            try x.pinUpload(x.walks, L.walks_off, std.mem.sliceAsBytes(wk_act[0..s2]));
++                            try x.pinUpload(x.semi_states, L.states_off, std.mem.sliceAsBytes(ss_act[0..s2]));
++                            keys_on_gpu = false;
++                        }
++                        if (keyed2 and !keys_on_gpu) {
++                            try x.pinUpload(x.keys, L.keys_off, std.mem.sliceAsBytes(k_act[0..s2]));
++                            keys_on_gpu = true;
++                        }
++                    } else {
++                        try cuda.copy_source.enqueue(x.d, x.semi_cids, std.mem.sliceAsBytes(cids[0 .. s2 * block]), x.s);
++                        try cuda.copy_source.enqueue(x.d, x.bpos, std.mem.sliceAsBytes(bpos[0 .. s2 * 2 * block]), x.s);
++                        try cuda.copy_source.enqueue(x.d, x.rings, std.mem.sliceAsBytes(r_act[0..s2]), x.s);
++                        try cuda.copy_source.enqueue(x.d, x.starts, std.mem.sliceAsBytes(st_act[0..s2]), x.s);
++                        try cuda.copy_source.enqueue(x.d, x.froms, std.mem.sliceAsBytes(fr_act[0..s2]), x.s);
++                        try cuda.copy_source.enqueue(x.d, x.walks, std.mem.sliceAsBytes(wk_act[0..s2]), x.s);
++                        try cuda.copy_source.enqueue(x.d, x.semi_states, std.mem.sliceAsBytes(ss_act[0..s2]), x.s);
++                        if (keyed2) try cuda.copy_source.enqueue(x.d, x.keys, std.mem.sliceAsBytes(k_act[0..s2]), x.s);
++                    }
+                     x.synced = false;
+                     try x.launchSemiarNext(s2, keyed2, 2);
+                     for (act2[0..s2]) |orig| {
+                         states[orig].held = @min(depths[orig], @as(u32, semiar_max_depth));
+                         states[orig].fetched = false;
++                        states[orig].hdr_loaded = false;
++                    }
++                    if (x.semiar_lowsync) {
++                        try x.queueSemiHdrD2H(s2);
++                        x.semi_pending_pass = 2;
++                        x.semi_pending_n = s2;
++                        for (act2[0..s2], 0..) |orig, idx| x.semi_pending_streams[idx] = items[orig].stream;
+                     }
+                 }
+             }
+         }
+         x.passes += 1;
+         if (std.c.getenv("TF_INKLING2_DFLASH2_LOG") != null) {
+-            if (!x.synced) {
+-                try x.s.synchronize();
+-                x.synced = true;
+-            }
+             for (0..S) |s| {
+                 const l = states[s];
+                 try x.fetch(l);
+@@ -2005,6 +2268,7 @@ pub const Drafter = struct {
+             const eff_blocks = x.semiar_policy.effectiveMaxBlocks(S, max_req);
+             if (eff_blocks >= 2) return x.holdBatchSemiar(items, eff_blocks);
+         }
++        if (x.semi_pending_n > 0) try x.completeSemiPending();
+         const cur_block: usize = if (x.semiar) block else b16.chooseBlockSize(x.block_cap, x.b16_max_streams, S, max_req);
+         const cur_depth: u32 = @intCast(cur_block - 1);
+         const M = S * cur_block;
+@@ -2040,6 +2304,7 @@ pub const Drafter = struct {
+             l.anchor = anchor;
+             l.block_used = @intCast(cur_block);
+             l.fetched = false;
++            l.hdr_loaded = false;
+             l.bv = false;
+             if (keyedOn()) if (cuda.sample.ruleFor(item.sampling)) |r| {
+                 keys[s] = .{ .seed = r.seed, .inv_t = r.inv_t, .pos = @intCast(item.position) };
+@@ -2100,10 +2365,6 @@ pub const Drafter = struct {
+     }
+ };
+ 
+-fn bf32(h: u16) f32 {
+-    return @bitCast(@as(u32, h) << 16);
+-}
+-
+ fn go(f: cuda.Function, s: cuda.Stream, grid: cuda.Dim3, threads: u32, a: *cuda.Args) !void {
+     try cuda.launch.launch(f, .{ .grid = grid, .block = .{ .x = threads } }, s, a);
+ }
+diff --git a/zig/src/families/inkling2/mini_dflash_nvfp4.zig b/zig/src/families/inkling2/mini_dflash_nvfp4.zig
+new file mode 100644
+index 000000000..d9149425d
+--- /dev/null
++++ b/zig/src/families/inkling2/mini_dflash_nvfp4.zig
+@@ -0,0 +1,525 @@
++//! Native NVFP4 (E2M1 + block-16 E4M3 micro-scales + per-tensor FP32 global scale)
++//! host quantizer, env policy, VRAM estimator, and low-sync Semi-AR pinned header layout
++//! for Inkling-2-Mini DFlash2 and Semi-AR Block-Causal DFlash2.
++//!
++//! Zero-regression invariant:
++//!   - `TF_INKLING2_DFLASH2_NVFP4=0` (default OFF): bit-identical to the FP8 path.
++//!   - `TF_INKLING2_DFLASH2_NVFP4=1`: quantizes 5-layer backbone projections (`qkv`, `o`, `gu`, `down`)
++//!     directly from host BF16 tensors to packed `sm_121` NVFP4 (with optional `TF_INKLING2_DFLASH2_NVFP4_FC=1`
++//!     for `fc` + `tok_proj`), never allocating unused BF16/FP8 device copies for quantized weights.
++//!   - `TF_INKLING2_SEMIAR_LOWSYNC=1` (opt-in, Semi-AR only): replaces blocking stream sync + pageable
++//!     per-stream D2H walk downloads between Pass 0 -> Pass 1 -> Pass 2 with a <= 4 KB pinned host buffer,
++//!     narrow contiguous 64 B/stream async D2H decision headers, and a dedicated ordering event.
++const std = @import("std");
++const semiar = @import("mini_dflash_semiar.zig");
++
++pub const block_size: usize = 16;
++pub const k_align: usize = 64;
++pub const n_align: usize = 128;
++pub const e4m3_max: f32 = 448.0;
++pub const e2m1_max: f32 = 6.0;
++
++/// E2M1 positive magnitudes indexed by 3-bit code `0..7`.
++pub const e2m1_mag = [8]f32{ 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0 };
++
++/// Non-negative E4M3FN values indexed by 7-bit code `0..126` (`127` = NaN is excluded).
++pub const e4m3_table: [127]f32 = buildE4m3Table();
++
++fn buildE4m3Table() [127]f32 {
++    var table: [127]f32 = undefined;
++    for (&table, 0..) |*v, c| {
++        const ex: u32 = @intCast(c >> 3);
++        const mant: f32 = @floatFromInt(c & 7);
++        if (ex == 0) {
++            v.* = mant * (1.0 / 512.0);
++        } else {
++            const p2: f32 = @bitCast((120 + ex) << 23); // exact 2^(ex - 7)
++            v.* = (1.0 + mant * 0.125) * p2;
++        }
++    }
++    return table;
++}
++
++/// Parse an opt-in boolean environment toggle (default OFF when unset/empty/"0"/"false"/"off").
++pub fn parseOptIn(raw: ?[]const u8) bool {
++    const s = raw orelse return false;
++    const trimmed = std.mem.trim(u8, s, " \t\r\n");
++    if (trimmed.len == 0) return false;
++    if (trimmed[0] == '0') return false;
++    if (std.ascii.eqlIgnoreCase(trimmed, "false") or std.ascii.eqlIgnoreCase(trimmed, "off") or std.ascii.eqlIgnoreCase(trimmed, "no")) return false;
++    return true;
++}
++
++pub fn nvfp4Enabled(env_nvfp4: ?[]const u8) bool {
++    return parseOptIn(env_nvfp4);
++}
++
++/// `TF_INKLING2_DFLASH2_NVFP4_FC=1` only activates when `TF_INKLING2_DFLASH2_NVFP4=1` is also enabled,
++/// guaranteeing `NVFP4=0` stays 100% bit-identical to the FP8 path.
++pub fn nvfp4FcEnabled(env_nvfp4: ?[]const u8, env_nvfp4_fc: ?[]const u8) bool {
++    return parseOptIn(env_nvfp4) and parseOptIn(env_nvfp4_fc);
++}
++
++/// `TF_INKLING2_SEMIAR_LOWSYNC=1` only activates for Semi-AR checkpoints (0 bytes / 0 overhead on b8/b16).
++pub fn lowSyncEnabled(is_semiar: bool, env_lowsync: ?[]const u8) bool {
++    return is_semiar and parseOptIn(env_lowsync);
++}
++
++pub fn backboneLabel(nvfp4_on: bool, nvfp4_fc_on: bool, layers8_on: bool) []const u8 {
++    if (nvfp4_on) return if (nvfp4_fc_on) "nvfp4+fc" else "nvfp4";
++    return if (layers8_on) "fp8" else "bf16";
++}
++
++/// Convert raw BF16 bits to FP32.
++pub inline fn bf16ToF32(h: u16) f32 {
++    return @bitCast(@as(u32, h) << 16);
++}
++
++/// Convert FP32 to BF16 (round-to-nearest-even) for host tests.
++pub fn f32ToBf16(x: f32) u16 {
++    const u: u32 = @bitCast(x);
++    if ((u & 0x7FFF_FFFF) > 0x7F80_0000) return @truncate((u >> 16) | 0x0040); // qNaN
++    const rounding: u32 = 0x7FFF + ((u >> 16) & 1);
++    return @truncate((u +% rounding) >> 16);
++}
++
++/// Nearest non-negative E4M3FN code in `0..126` matching TensorFold `fp4Of()` tie-breaking.
++pub inline fn f32ToE4m3Code(want: f32) u8 {
++    if (!(want > 0.0)) return 0;
++    var lo: usize = 0;
++    var hi: usize = e4m3_table.len - 1;
++    while (lo < hi) {
++        const mid = (lo + hi) / 2;
++        if (e4m3_table[mid] < want) lo = mid + 1 else hi = mid;
++    }
++    const sc: usize = if (lo > 0 and want - e4m3_table[lo - 1] <= e4m3_table[lo] - want) lo - 1 else lo;
++    return @intCast(sc);
++}
++
++/// Quantize a single FP32 value to an E2M1 4-bit nibble given effective block step `e4m3(sc) * gs`.
++pub inline fn quantizeE2m1Nibble(val: f32, step: f32) u8 {
++    const mag = if (step > 0.0) @abs(val) / step else 0.0;
++    const idx: u8 = if (mag < 0.25)
++        0
++    else if (mag < 0.75)
++        1
++    else if (mag < 1.25)
++        2
++    else if (mag < 1.75)
++        3
++    else if (mag < 2.5)
++        4
++    else if (mag < 3.5)
++        5
++    else if (mag < 5.0)
++        6
++    else
++        7;
++    return idx | (if (val < 0.0 and idx != 0) @as(u8, 8) else 0);
++}
++
++/// Dequantize an E2M1 4-bit nibble back to FP32.
++pub inline fn dequantizeE2m1(nib: u8) f32 {
++    const m = e2m1_mag[nib & 7];
++    return if ((nib & 8) != 0) -m else m;
++}
++
++/// Scan BF16 elements for exact finite amax; rejects any NaN/Inf with `error.DFlash2WeightRange`.
++pub fn scanAmaxBf16(src: []const u16) error{DFlash2WeightRange}!f32 {
++    var m: f32 = 0.0;
++    for (src) |h| {
++        const v = bf16ToF32(h);
++        if (!std.math.isFinite(v)) return error.DFlash2WeightRange;
++        const av = @abs(v);
++        if (av > m) m = av;
++    }
++    return m;
++}
++
++/// Quantize a single BF16 row of length `k` (multiple of 16) into packed E2M1 bytes (`k / 2`)
++/// and E4M3 micro-scales (`k / 16`) under global scale `gs` (`> 0`).
++pub fn quantizeRowBf16(src: []const u16, gs: f32, out_codes: []u8, out_scales: []u8) void {
++    const k = src.len;
++    std.debug.assert(k % block_size == 0);
++    std.debug.assert(out_codes.len == k / 2);
++    std.debug.assert(out_scales.len == k / block_size);
++    std.debug.assert(gs > 0.0 and std.math.isFinite(gs));
++    for (0..k / block_size) |b| {
++        const blk = src[b * block_size ..][0..block_size];
++        var bmax: f32 = 0.0;
++        for (blk) |h| {
++            const av = @abs(bf16ToF32(h));
++            if (av > bmax) bmax = av;
++        }
++        const want = bmax / e2m1_max / gs;
++        const sc = f32ToE4m3Code(want);
++        out_scales[b] = sc;
++        const step = e4m3_table[sc] * gs;
++        for (0..8) |q| {
++            const nib0 = quantizeE2m1Nibble(bf16ToF32(blk[2 * q]), step);
++            const nib1 = quantizeE2m1Nibble(bf16ToF32(blk[2 * q + 1]), step);
++            out_codes[b * 8 + q] = nib0 | (nib1 << 4);
++        }
++    }
++}
++
++/// Quantize a row-major `[n, k]` BF16 weight matrix to NVFP4 (`codes[n, k/2]`, `scales[n, k/16]`).
++/// Returns `null` when the entire matrix is identically zero (allowing callers with `allow_zero = true`
++/// such as Step-0 zero-init `tok_proj` to keep BF16 safely); otherwise returns the FP32 global scale `gs`.
++pub fn quantizeMatrixBf16(
++    src: []const u16,
++    n: usize,
++    k: usize,
++    out_codes: []u8,
++    out_scales: []u8,
++) error{DFlash2WeightRange}!?f32 {
++    if (n == 0 or k == 0 or k % k_align != 0) return error.DFlash2WeightRange;
++    if (src.len != n * k or out_codes.len != n * (k / 2) or out_scales.len != n * (k / block_size)) {
++        return error.DFlash2WeightRange;
++    }
++    const m = try scanAmaxBf16(src);
++    if (m == 0.0) return null;
++    const gs: f32 = m / (e2m1_max * e4m3_max);
++    if (!(gs > 0.0) or !std.math.isFinite(gs)) return error.DFlash2WeightRange;
++    for (0..n) |r| {
++        quantizeRowBf16(
++            src[r * k ..][0..k],
++            gs,
++            out_codes[r * (k / 2) ..][0 .. k / 2],
++            out_scales[r * (k / block_size) ..][0 .. k / block_size],
++        );
++    }
++    return gs;
++}
++
++/// Exact FP32 reference dequantization of `[n, k]` NVFP4 (`code * e4m3(scale) * gs`).
++pub fn dequantizeMatrix(codes: []const u8, scales: []const u8, gs: f32, n: usize, k: usize, out: []f32) void {
++    std.debug.assert(k % block_size == 0);
++    std.debug.assert(codes.len == n * (k / 2) and scales.len == n * (k / block_size) and out.len == n * k);
++    for (0..n) |r| {
++        for (0..k / block_size) |b| {
++            const step = e4m3_table[scales[r * (k / block_size) + b]] * gs;
++            for (0..8) |q| {
++                const byte = codes[r * (k / 2) + b * 8 + q];
++                out[r * k + b * block_size + 2 * q] = dequantizeE2m1(byte & 0xF) * step;
++                out[r * k + b * block_size + 2 * q + 1] = dequantizeE2m1(byte >> 4) * step;
++            }
++        }
++    }
++}
++
++/// Packed device bytes for a single `[n, k]` weight in NVFP4 (`words` + `scales`), matching `cuda.nvfp4`.
++pub fn packedNvfp4Bytes(n: usize, k: usize) usize {
++    const npad = (n + n_align - 1) / n_align * n_align;
++    return npad * (k / 2) + npad * (k / block_size);
++}
++
++/// Packed device bytes for a single `[n, k]` weight in FP8 (`codes`), matching `cuda.modelopt`.
++pub fn packedFp8Bytes(n: usize, k: usize) usize {
++    const npad = (n + n_align - 1) / n_align * n_align;
++    return npad * k;
++}
++
++/// Packed device bytes for a single `[n, k]` weight in BF16 (`codes`), matching `cuda.modelopt`.
++pub fn packedBf16Bytes(n: usize, k: usize) usize {
++    const npad = (n + n_align - 1) / n_align * n_align;
++    return npad * k * 2;
++}
++
++/// Total device bytes of the 5-layer DFlash2 backbone (`qkv`, `o`, `gu`, `down` x 5) in NVFP4 vs FP8-only.
++pub const BackboneFootprint = struct {
++    nvfp4_bytes: usize,
++    fp8_bytes: usize,
++    bf16_plus_fp8_bytes: usize,
++};
++
++pub fn fiveLayerBackboneFootprint() BackboneFootprint {
++    const H = semiar.hidden;
++    const qw = semiar.q_heads * semiar.head_dim;
++    const qkv_w = qw + 2 * semiar.kv_width;
++    const inter = semiar.inter;
++    const shapes = [_][2]usize{
++        .{ qkv_w, H }, // qkv: [6144, 2304]
++        .{ H, qw }, // o: [2304, 4096]
++        .{ 2 * inter, H }, // gu: [13824, 2304]
++        .{ H, inter }, // down: [2304, 6912]
++    };
++    var fp4: usize = 0;
++    var fp8: usize = 0;
++    var bf16: usize = 0;
++    for (shapes) |s| {
++        fp4 += packedNvfp4Bytes(s[0], s[1]);
++        fp8 += packedFp8Bytes(s[0], s[1]);
++        bf16 += packedBf16Bytes(s[0], s[1]);
++    }
++    return .{
++        .nvfp4_bytes = semiar.layers_n * fp4,
++        .fp8_bytes = semiar.layers_n * fp8,
++        .bf16_plus_fp8_bytes = semiar.layers_n * (bf16 + fp8),
++    };
++}
++
++// ---------------------------------------------------------------------------
++// Low-Sync Semi-AR Pinned Host Scratch Layout & Decision Header Unpack
++// ---------------------------------------------------------------------------
++
++pub const max_batch: usize = 16;
++pub const hdr_words_per_stream: usize = 16; // 8 tokens + 8 chances
++pub const hdr_bytes_per_stream: usize = hdr_words_per_stream * 4; // 64 bytes
++
++/// Compact <= 4 KB pinned host buffer layout used ONLY when `TF_INKLING2_SEMIAR_LOWSYNC=1`.
++/// All offsets are 64-byte aligned so async H2D / D2H transfers stay cache-line aligned.
++pub const SemiPinLayout = struct {
++    pub const hdr_off: usize = 0; // [max_batch][16]u32 = 1024 B (D2H pass decision header)
++    pub const hdr_bytes: usize = max_batch * hdr_bytes_per_stream; // 1024 B
++    pub const cids_off: usize = 1024; // [max_batch * 8]i32 = 512 B (Pass 0 ids / Pass 1..2 cids)
++    pub const bpos_off: usize = 1536; // [max_batch * 16]i32 = 1024 B
++    pub const rings_off: usize = 2560; // [max_batch]u64 = 128 B
++    pub const starts_off: usize = 2688; // [max_batch]i64 = 128 B
++    pub const froms_off: usize = 2816; // [max_batch]i64 = 128 B
++    pub const walks_off: usize = 2944; // [max_batch]u64 = 128 B
++    pub const states_off: usize = 3072; // [max_batch]u64 = 128 B
++    pub const keys_off: usize = 3200; // [max_batch]DraftKey (24 B * 16 = 384 B)
++    pub const used_bytes: usize = 3584;
++    pub const total_bytes: usize = 4096; // strictly <= 4 KB!
++};
++
++/// Unpack one stream's 16-word (64-byte) compact header from `tf_ink2d_select_semiar`
++/// into the stream's host `walk` buffer at `pass_idx * 8` (tokens) and `walk_stride + pass_idx * 8` (chances).
++pub fn unpackPassHeader(hdr_stream: []const u32, pass_idx: usize, walk_stride: usize, walk_out: []u32) void {
++    std.debug.assert(hdr_stream.len >= hdr_words_per_stream);
++    std.debug.assert(pass_idx < semiar.max_blocks_cap);
++    std.debug.assert(walk_stride >= semiar.max_total_block);
++    std.debug.assert(walk_out.len >= 2 * walk_stride);
++    const base = pass_idx * semiar.mini_block;
++    @memcpy(walk_out[base..][0..semiar.mini_block], hdr_stream[0..semiar.mini_block]);
++    @memcpy(walk_out[walk_stride + base ..][0..semiar.mini_block], hdr_stream[semiar.mini_block..][0..semiar.mini_block]);
++}
++
++/// True iff every active stream from the previous pass continued in identical ascending order
++/// (always true for c=1 hero decode when continuing!), allowing Pass 1 / Pass 2 to skip
++/// redundant H2D re-uploads of unchanged stream pointer tables (`rings`, `starts`, `froms`, `walks`, `keys`).
++pub inline fn isUncompacted(prev_s: usize, next_s: usize) bool {
++    return next_s == prev_s;
++}
++
++// ---------------------------------------------------------------------------
++// Host Unit Tests
++// ---------------------------------------------------------------------------
++
++test "NVFP4 env toggles and zero-regression defaults" {
++    const t = std.testing;
++    // Defaults are OFF: nothing changes until the switch is set
++    try t.expect(!nvfp4Enabled(null));
++    try t.expect(!nvfp4Enabled(""));
++    try t.expect(!nvfp4Enabled("0"));
++    try t.expect(!nvfp4Enabled(" 0 "));
++    try t.expect(!nvfp4Enabled("false"));
++    try t.expect(!nvfp4Enabled("off"));
++    try t.expect(nvfp4Enabled("1"));
++    try t.expect(nvfp4Enabled(" 1\n"));
++    try t.expect(nvfp4Enabled("true"));
++
++    // NVFP4_FC requires NVFP4=1
++    try t.expect(!nvfp4FcEnabled(null, "1"));
++    try t.expect(!nvfp4FcEnabled("0", "1"));
++    try t.expect(!nvfp4FcEnabled("1", null));
++    try t.expect(!nvfp4FcEnabled("1", "0"));
++    try t.expect(nvfp4FcEnabled("1", "1"));
++
++    // LOWSYNC requires Semi-AR checkpoint AND opt-in
++    try t.expect(!lowSyncEnabled(false, "1"));
++    try t.expect(!lowSyncEnabled(true, null));
++    try t.expect(!lowSyncEnabled(true, "0"));
++    try t.expect(lowSyncEnabled(true, "1"));
++
++    try t.expectEqualStrings("fp8", backboneLabel(false, false, true));
++    try t.expectEqualStrings("bf16", backboneLabel(false, false, false));
++    try t.expectEqualStrings("nvfp4", backboneLabel(true, false, true));
++    try t.expectEqualStrings("nvfp4+fc", backboneLabel(true, true, true));
++}
++
++test "NVFP4 E4M3 table and E2M1 block-16 quantize-dequantize exactness and zero/nonfinite safety" {
++    const t = std.testing;
++    // Verify E4M3FN table bounds
++    try t.expectEqual(@as(f32, 0.0), e4m3_table[0]);
++    try t.expectEqual(@as(f32, 1.0 / 512.0), e4m3_table[1]); // min subnormal 2^-9
++    try t.expectEqual(@as(f32, 1.0 / 64.0), e4m3_table[8]); // min normal 2^-6
++    try t.expectEqual(@as(f32, 1.0), e4m3_table[0x38]); // 1.0
++    try t.expectEqual(@as(f32, 448.0), e4m3_table[126]); // max finite E4M3FN
++    try t.expectEqual(@as(u8, 0), f32ToE4m3Code(0.0));
++    try t.expectEqual(@as(u8, 0x38), f32ToE4m3Code(1.0));
++    try t.expectEqual(@as(u8, 126), f32ToE4m3Code(448.0));
++    try t.expectEqual(@as(u8, 126), f32ToE4m3Code(500.0));
++
++    // Exact representable matrix: 2 rows x 64 cols with exact E2M1 values * exact E4M3 scales!
++    // Max element = 6.0 * 448.0 = 2688.0 -> gs = 1.0 exactly!
++    const n = 2;
++    const k = 64;
++    var src: [n * k]u16 = @splat(0);
++    // Block 0 (cols 0..15): max = 2688.0 -> scale = 448.0 (code 126), exact multiples of 448 * e2m1
++    const vals0 = [16]f32{ 0.0, 224.0, 448.0, 672.0, 896.0, 1344.0, 1792.0, 2688.0, -0.0, -224.0, -448.0, -672.0, -896.0, -1344.0, -1792.0, -2688.0 };
++    for (vals0, 0..) |v, i| src[i] = f32ToBf16(v);
++    // Block 1 (cols 16..31): all zeros -> scale = 0, codes = 0, zero NaN!
++    // Block 2 (cols 32..47): small scale 1.0 -> max = 6.0
++    const vals2 = [16]f32{ 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0, 0.0 };
++    for (vals2, 0..) |v, i| src[32 + i] = f32ToBf16(v);
++    // Row 1 Block 0: negative-only scale 2.0 -> max = 12.0
++    src[k + 0] = f32ToBf16(-12.0);
++    src[k + 1] = f32ToBf16(-6.0);
++    src[k + 2] = f32ToBf16(-3.0);
++
++    var codes: [n * k / 2]u8 = undefined;
++    var scales: [n * k / 16]u8 = undefined;
++    const gs_opt = try quantizeMatrixBf16(&src, n, k, &codes, &scales);
++    try t.expect(gs_opt != null);
++    try t.expectApproxEqAbs(@as(f32, 1.0), gs_opt.?, 1e-6);
++    try t.expectEqual(@as(u8, 126), scales[0]);
++    try t.expectEqual(@as(u8, 0), scales[1]);
++    try t.expectEqual(@as(u8, 0x38), scales[2]); // 1.0
++    try t.expectEqual(@as(u8, 0x40), scales[4]); // 2.0
++
++    var deq: [n * k]f32 = undefined;
++    dequantizeMatrix(&codes, &scales, gs_opt.?, n, k, &deq);
++    for (0..n * k) |i| {
++        const want = bf16ToF32(src[i]);
++        try t.expectApproxEqAbs(want, deq[i], 1e-4);
++    }
++
++    // All-zero matrix returns null cleanly (Step-0 zero-init tok_proj safety!)
++    var zeros: [n * k]u16 = @splat(0);
++    try t.expectEqual(@as(?f32, null), try quantizeMatrixBf16(&zeros, n, k, &codes, &scales));
++
++    // NaN / Inf rejected cleanly
++    var with_nan = zeros;
++    with_nan[17] = 0x7FC0; // BF16 qNaN
++    try t.expectError(error.DFlash2WeightRange, quantizeMatrixBf16(&with_nan, n, k, &codes, &scales));
++    var with_inf = zeros;
++    with_inf[5] = 0x7F80; // BF16 +Inf
++    try t.expectError(error.DFlash2WeightRange, quantizeMatrixBf16(&with_inf, n, k, &codes, &scales));
++
++    // Misaligned K rejected cleanly
++    var bad_codes: [16]u8 = undefined;
++    var bad_scales: [2]u8 = undefined;
++    var bad_src: [32]u16 = @splat(f32ToBf16(1.0));
++    try t.expectError(error.DFlash2WeightRange, quantizeMatrixBf16(&bad_src, 1, 32, &bad_codes, &bad_scales));
++}
++
++test "NVFP4 5-layer backbone alignment and VRAM savings" {
++    const t = std.testing;
++    // All 5L backbone + fc + tok_proj shapes are exact multiples of 128 (N) and 64 (K)
++    for ([_][2]usize{
++        .{ 6144, 2304 }, // qkv
++        .{ 2304, 4096 }, // o
++        .{ 13824, 2304 }, // gu
++        .{ 2304, 6912 }, // down
++        .{ 2304, 9216 }, // fc
++        .{ 2304, 2304 }, // tok_proj
++    }) |s| {
++        try t.expectEqual(@as(usize, 0), s[0] % n_align);
++        try t.expectEqual(@as(usize, 0), s[1] % k_align);
++    }
++    const fp = fiveLayerBackboneFootprint();
++    // NVFP4 = 0.5625 B/param vs FP8 = 1.0 B/param (> 43% bandwidth cut), and eliminates dead BF16 copy (~0.87 GB VRAM saved!)
++    try t.expect(fp.nvfp4_bytes * 16 == fp.fp8_bytes * 9);
++    try t.expect(fp.bf16_plus_fp8_bytes - fp.nvfp4_bytes > 800_000_000);
++}
++
++test "Low-sync Semi-AR pinned layout <= 4 KB and bit-exact 3-pass header unpack parity" {
++    const t = std.testing;
++    try t.expect(SemiPinLayout.total_bytes <= 4096);
++    try t.expect(SemiPinLayout.used_bytes <= SemiPinLayout.total_bytes);
++    try t.expectEqual(@as(usize, 0), SemiPinLayout.cids_off % 64);
++    try t.expectEqual(@as(usize, 0), SemiPinLayout.bpos_off % 64);
++    try t.expectEqual(@as(usize, 0), SemiPinLayout.rings_off % 64);
++    try t.expectEqual(@as(usize, 0), SemiPinLayout.keys_off % 64);
++
++    // Build ground-truth 24-row Semi-AR walk buffer (tokens 0..23, chances 24..47)
++    var ref_walk: [2 * semiar.max_total_block]u32 = @splat(0);
++    ref_walk[0] = 42; // anchor
++    ref_walk[semiar.max_total_block + 0] = @bitCast(@as(f32, 0.0));
++    for (1..semiar.max_total_block) |i| {
++        ref_walk[i] = @intCast(1000 + i * 17);
++        const p: f32 = 0.97 - @as(f32, @floatFromInt(i)) * 0.002;
++        ref_walk[semiar.max_total_block + i] = @bitCast(p);
++    }
++
++    // Simulate tf_ink2d_select_semiar writing 16-word (64 B) compact headers for Pass 0, Pass 1, Pass 2
++    var lowsync_walk: [2 * semiar.max_total_block]u32 = @splat(0);
++    for (0..3) |pass_idx| {
++        var hdr: [hdr_words_per_stream]u32 = undefined;
++        const base = pass_idx * semiar.mini_block;
++        for (0..semiar.mini_block) |i| {
++            hdr[i] = ref_walk[base + i];
++            hdr[semiar.mini_block + i] = ref_walk[semiar.max_total_block + base + i];
++        }
++        unpackPassHeader(&hdr, pass_idx, semiar.max_total_block, &lowsync_walk);
++
++        // Verify adaptive continuation decision matches reference bit-for-bit after Pass 0 and Pass 1!
++        if (pass_idx == 0) {
++            var p0_ref: [7]f32 = undefined;
++            var p0_ls: [7]f32 = undefined;
++            for (0..7) |i| {
++                p0_ref[i] = @bitCast(ref_walk[semiar.max_total_block + 1 + i]);
++                p0_ls[i] = @bitCast(lowsync_walk[semiar.max_total_block + 1 + i]);
++            }
++            try t.expectEqual(
++                semiar.shouldContinuePass1(3, 23, &p0_ref, semiar.default_tau1),
++                semiar.shouldContinuePass1(3, 23, &p0_ls, semiar.default_tau1),
++            );
++        } else if (pass_idx == 1) {
++            var p0_ref: [7]f32 = undefined;
++            var p1_ref: [8]f32 = undefined;
++            var p0_ls: [7]f32 = undefined;
++            var p1_ls: [8]f32 = undefined;
++            for (0..7) |i| {
++                p0_ref[i] = @bitCast(ref_walk[semiar.max_total_block + 1 + i]);
++                p0_ls[i] = @bitCast(lowsync_walk[semiar.max_total_block + 1 + i]);
++            }
++            for (0..8) |i| {
++                p1_ref[i] = @bitCast(ref_walk[semiar.max_total_block + 8 + i]);
++                p1_ls[i] = @bitCast(lowsync_walk[semiar.max_total_block + 8 + i]);
++            }
++            try t.expectEqual(
++                semiar.shouldContinuePass2(3, 23, &p0_ref, &p1_ref, semiar.default_tau2),
++                semiar.shouldContinuePass2(3, 23, &p0_ls, &p1_ls, semiar.default_tau2),
++            );
++        }
++    }
++    // Final 48-word walk buffer is 100% bit-identical!
++    try t.expectEqualSlices(u32, &ref_walk, &lowsync_walk);
++    try t.expect(isUncompacted(1, 1));
++    try t.expect(isUncompacted(4, 4));
++    try t.expect(!isUncompacted(4, 2));
++}
++
++test "Low-sync header: a step the selector refused reaches the host as an invalid walk, token -1 and chance 0" {
++    const t = std.testing;
++    // The kernel packs walk words unchanged (walk[base + tid], chances[base + tid - 8]), so the sentinel a
++    // nonfinite adjusted score leaves in the walk is the word the host's token range check reads.
++    var hdr: [hdr_words_per_stream]u32 = undefined;
++    for (0..semiar.mini_block) |i| {
++        hdr[i] = @intCast(1000 + i * 17);
++        hdr[semiar.mini_block + i] = @bitCast(@as(f32, 0.9));
++    }
++    hdr[3] = 0xFFFF_FFFF; // draft 3's step: rejectRow wrote -1
++    hdr[semiar.mini_block + 3] = @bitCast(@as(f32, 0.0));
++    var walk: [2 * semiar.max_total_block]u32 = @splat(0);
++    unpackPassHeader(&hdr, 0, semiar.max_total_block, &walk);
++    try t.expectEqual(hdr[3], walk[3]);
++    try t.expectEqual(@as(f32, 0.0), @as(f32, @bitCast(walk[semiar.max_total_block + 3])));
++    var refused = false;
++    for (0..semiar.mini_block) |i| if (walk[1 + i] >= semiar.mask_token) {
++        refused = true;
++    };
++    try t.expect(refused);
++    // the same pass with every step valid passes the check, and its chances decide the continuation
++    hdr[3] = @intCast(1000 + 3 * 17);
++    hdr[semiar.mini_block + 3] = @bitCast(@as(f32, 0.9));
++    unpackPassHeader(&hdr, 0, semiar.max_total_block, &walk);
++    refused = false;
++    for (0..semiar.mini_block) |i| if (walk[1 + i] >= semiar.mask_token) {
++        refused = true;
++    };
++    try t.expect(!refused);
++}
+diff --git a/zig/src/families/inkling2/mini_native.zig b/zig/src/families/inkling2/mini_native.zig
+index 185aff988..f5b10d44e 100644
+--- a/zig/src/families/inkling2/mini_native.zig
++++ b/zig/src/families/inkling2/mini_native.zig
+@@ -134,11 +134,11 @@ pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []con
+         try own.b.attachDFlash(d);
+         const ch_label = if (!d.chances) "off" else if (d.chances_shared) "all streams" else "lone streams";
+         if (d.semiar) {
+-            std.log.info("Inkling 2 Mini DFlash2 Semi-AR: adaptive 1x8..{d}x8 ({d} max drafts, <= {d} streams, high_c={d}x8, tau1={d:.2}, tau2={d:.2}, fine_cal={}, vcap={}, bv={s}, suffix={s}[min={d},max={d},wide_min={d},wide_c<={d},splice={d}]) from {s}, {s} head, chances {s}, {d:.2} GB fixed, {d:.2} MB a stream", .{ d.semiar_policy.max_blocks, d.depthCap(), d.semiar_policy.max_streams, d.semiar_policy.high_c_blocks, d.semiar_policy.tau1, d.semiar_policy.tau2, d.fine_landing_on, d.vcap, if (@import("mini_bv.zig").on()) "on" else "off", if (d.suffix_cfg.enabled) "on" else "off", d.suffix_cfg.min_match, d.suffix_cfg.max_draft, d.suffix_cfg.wide_min_match, d.suffix_cfg.wide_max_streams, d.suffix_cfg.splice_min, dir, if (d.head) |h| (if (h.mode == .fp4) "nvfp4" else "fp8") else "bf16", ch_label, @as(f64, @floatFromInt(d.fixedBytes())) / 1e9, @as(f64, @floatFromInt(d.streamBytes())) / 1e6 });
++            std.log.info("Inkling 2 Mini DFlash2 Semi-AR: adaptive 1x8..{d}x8 ({d} max drafts, <= {d} streams, high_c={d}x8, tau1={d:.2}, tau2={d:.2}, backbone={s}, lowsync={}, fine_cal={}, vcap={}, bv={s}, suffix={s}[min={d},max={d},wide_min={d},wide_c<={d},splice={d}]) from {s}, {s} head, chances {s}, {d:.2} GB fixed, {d:.2} MB a stream", .{ d.semiar_policy.max_blocks, d.depthCap(), d.semiar_policy.max_streams, d.semiar_policy.high_c_blocks, d.semiar_policy.tau1, d.semiar_policy.tau2, d.backboneMode(), d.semiar_lowsync, d.fine_landing_on, d.vcap, if (@import("mini_bv.zig").on()) "on" else "off", if (d.suffix_cfg.enabled) "on" else "off", d.suffix_cfg.min_match, d.suffix_cfg.max_draft, d.suffix_cfg.wide_min_match, d.suffix_cfg.wide_max_streams, d.suffix_cfg.splice_min, dir, if (d.head) |h| (if (h.mode == .fp4) "nvfp4" else "fp8") else "bf16", ch_label, @as(f64, @floatFromInt(d.fixedBytes())) / 1e9, @as(f64, @floatFromInt(d.streamBytes())) / 1e6 });
+         } else if (d.block_cap == dflash.max_block) {
+-            std.log.info("Inkling 2 Mini DFlash2: adaptive {d}/{d} drafts a block (b16 <= {d} streams, fine_cal={}, vcap={}, bv={s}, suffix={s}[min={d},max={d},wide_min={d},wide_c<={d},splice={d}]) from {s} (Apache-2.0), {s} head, chances {s}, {d:.2} GB fixed, {d:.2} MB a stream", .{ d.depthCap(), dflash.depth, d.b16_max_streams, d.fine_landing_on, d.vcap, if (@import("mini_bv.zig").on()) "on" else "off", if (d.suffix_cfg.enabled) "on" else "off", d.suffix_cfg.min_match, d.suffix_cfg.max_draft, d.suffix_cfg.wide_min_match, d.suffix_cfg.wide_max_streams, d.suffix_cfg.splice_min, dir, if (d.head) |h| (if (h.mode == .fp4) "nvfp4" else "fp8") else "bf16", ch_label, @as(f64, @floatFromInt(d.fixedBytes())) / 1e9, @as(f64, @floatFromInt(d.streamBytes())) / 1e6 });
++            std.log.info("Inkling 2 Mini DFlash2: adaptive {d}/{d} drafts a block (b16 <= {d} streams, backbone={s}, fine_cal={}, vcap={}, bv={s}, suffix={s}[min={d},max={d},wide_min={d},wide_c<={d},splice={d}]) from {s} (Apache-2.0), {s} head, chances {s}, {d:.2} GB fixed, {d:.2} MB a stream", .{ d.depthCap(), dflash.depth, d.b16_max_streams, d.backboneMode(), d.fine_landing_on, d.vcap, if (@import("mini_bv.zig").on()) "on" else "off", if (d.suffix_cfg.enabled) "on" else "off", d.suffix_cfg.min_match, d.suffix_cfg.max_draft, d.suffix_cfg.wide_min_match, d.suffix_cfg.wide_max_streams, d.suffix_cfg.splice_min, dir, if (d.head) |h| (if (h.mode == .fp4) "nvfp4" else "fp8") else "bf16", ch_label, @as(f64, @floatFromInt(d.fixedBytes())) / 1e9, @as(f64, @floatFromInt(d.streamBytes())) / 1e6 });
+         } else {
+-            std.log.info("Inkling 2 Mini DFlash2: {d} drafts a block (suffix={s}[min={d},max={d},wide_min={d},wide_c<={d},splice={d}]) from {s} (Apache-2.0), {s} head, chances {s}, block verification {s}, {d:.2} GB fixed, {d:.2} MB a stream", .{ d.depthCap(), if (d.suffix_cfg.enabled) "on" else "off", d.suffix_cfg.min_match, d.suffix_cfg.max_draft, d.suffix_cfg.wide_min_match, d.suffix_cfg.wide_max_streams, d.suffix_cfg.splice_min, dir, if (d.head) |h| (if (h.mode == .fp4) "nvfp4" else "fp8") else "bf16", ch_label, if (@import("mini_bv.zig").on()) "on" else "off", @as(f64, @floatFromInt(d.fixedBytes())) / 1e9, @as(f64, @floatFromInt(d.streamBytes())) / 1e6 });
++            std.log.info("Inkling 2 Mini DFlash2: {d} drafts a block (backbone={s}, suffix={s}[min={d},max={d},wide_min={d},wide_c<={d},splice={d}]) from {s} (Apache-2.0), {s} head, chances {s}, block verification {s}, {d:.2} GB fixed, {d:.2} MB a stream", .{ d.depthCap(), d.backboneMode(), if (d.suffix_cfg.enabled) "on" else "off", d.suffix_cfg.min_match, d.suffix_cfg.max_draft, d.suffix_cfg.wide_min_match, d.suffix_cfg.wide_max_streams, d.suffix_cfg.splice_min, dir, if (d.head) |h| (if (h.mode == .fp4) "nvfp4" else "fp8") else "bf16", ch_label, if (@import("mini_bv.zig").on()) "on" else "off", @as(f64, @floatFromInt(d.fixedBytes())) / 1e9, @as(f64, @floatFromInt(d.streamBytes())) / 1e6 });
+         }
+         return .{ .drafter = d.drafter(), .ctx = d, .close = closeDFlash, .reserve = reserveDFlash };
+     }
+diff --git a/zig/tests/inkling2_dflash_top.py b/zig/tests/inkling2_dflash_top.py
+index f23f4d1ad..162bc4135 100644
+--- a/zig/tests/inkling2_dflash_top.py
++++ b/zig/tests/inkling2_dflash_top.py
+@@ -210,3 +210,28 @@ exclude(And(alloc_ok, freed != 1))
+ exclude(And(Not(alloc_ok), Or(freed != 0, in_list)))
+ exclude(And(in_list, Not(And(memset_ok, append_ok))))
+ print('DFlash2 slot buffer: one owner on every failure path (before: SAT; after: UNSAT)')
++
++# The low-sync pin's custody. A pinned buffer with an asynchronous copy in flight keeps exactly one owner until a
++# wait proves completion: it is freed only then, and otherwise the quarantine's reaper holds it. Before, the custody
++# record was allocated at teardown (retainPinned), after the wait had failed, so an exhausted record pool left the
++# pin with no owner. Now the record is reserved before the first asynchronous use and the hand-over allocates nothing.
++busy, recorded, event_ok, stream_ok, node_free = Bools('busy recorded event_ok stream_ok node_free')
++
++
++def teardown(reserved_before):
++    """Free and ownership of the pin at teardown: a busy pin drains through its recorded event, else its stream."""
++    drained = If(recorded, event_ok, stream_ok)
++    live = And(busy, Not(drained))  # completion not proved: a copy may still read or write the buffer
++    return Or(Not(busy), drained), And(live, If(reserved_before, BoolVal(True), node_free))
++
++
++freed, owned = teardown(False)
++lost = And(Not(freed), Not(owned))
++exhibit(And(busy, recorded, Not(event_ok), Not(node_free), lost))  # the event's wait fails with no record to spare
++exhibit(And(busy, Not(recorded), Not(stream_ok), Not(node_free), lost))  # and so does the stream's
++freed, owned = teardown(True)
++lost = And(Not(freed), Not(owned))
++exclude(lost)  # a busy pin that did not drain is always owned
++exclude(And(freed, owned))  # never both
++exclude(And(busy, Not(If(recorded, event_ok, stream_ok)), freed))  # never freed without proof of completion
++print('DFlash2 low-sync pin: a busy pin that did not drain stays owned (before: SAT; after: UNSAT)')
+-- 
+2.54.0 (Apple Git-157)
+
