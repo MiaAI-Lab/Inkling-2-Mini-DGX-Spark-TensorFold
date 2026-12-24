@@ -9,9 +9,9 @@ License, Version 2.0 ([`LICENSE`](LICENSE)). The image `scripts/prepare.sh` buil
 - Patch `0054` (at most one thinking block before a required tool call): contributed by **[thegallier](https://github.com/thegallier)** ([PR #12](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold/pull/12)).
 - WSL2 / RTX Spark N1X defaults and documentation (`scripts/config.sh`, `start.sh`, `README.md`): contributed by **[tazmon95](https://github.com/tazmon95)** ([PR #11](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold/pull/11)).
 
-## Opt-in Temet drafter (patches `0055`–`0060`)
+## Opt-in Temet drafter and FP8 context ring (patches `0055`–`0061`)
 
-- Patches `0055`–`0060` and the [Temet-Inkling-2-Mini](https://huggingface.co/plotarmordev/Temet-Inkling-2-Mini) draft model (`DRAFTER=temet`): designed and built by **[plotarmordev](https://github.com/plotarmordev)**. The Semi-AR drafter extends the layout of Inco AI's `Inkling-2-Mini-DFlash2` (a causal token injector, a convolution carry across blocks, and one to three blocks a pass) on top of DFlash (z-lab, MIT). Patch `0059` replaces the hot-vocabulary list that patch `0032` embeds from knapcio's recipe with a second list; the first stays available with `TF_INKLING2_HOTVOCAB_V1=1`.
+- Patches `0055`–`0061` and the [Temet-Inkling-2-Mini](https://huggingface.co/plotarmordev/Temet-Inkling-2-Mini) draft model (`DRAFTER=temet`): designed and built by **[plotarmordev](https://github.com/plotarmordev)**. The Semi-AR drafter extends the layout of Inco AI's `Inkling-2-Mini-DFlash2` (a causal token injector, a convolution carry across blocks, and one to three blocks a pass) on top of DFlash (z-lab, MIT). Patch `0059` replaces the hot-vocabulary list that patch `0032` embeds from knapcio's recipe with a second list; the first stays available with `TF_INKLING2_HOTVOCAB_V1=1`.
 
 ## Original in v3
 
