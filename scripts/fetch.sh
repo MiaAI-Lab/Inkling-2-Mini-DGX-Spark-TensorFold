@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Download the upstream Inkling-2-Mini checkpoint (thinkingmachines/Inkling-2-Mini, a pinned revision) into MODEL_DIR,
-# or with `drafter` the DFlash2 draft model (incoai/Inkling-2-Mini-DFlash2, a pinned revision) into DRAFTER_DIR.
+# or with `drafter` the draft model into DRAFTER_DIR: incoai/Inkling-2-Mini-DFlash2 at a pinned revision (DRAFTER=dflash2),
+# or plotarmordev/Temet-Inkling-2-Mini with its config and hot-vocabulary list (DRAFTER=temet).
 # Resumable (curl -C -); the weights are checked against the hub's SHA-256 by scripts/prepare.sh.
 # Usage: scripts/fetch.sh [DIR]  |  scripts/fetch.sh drafter [DIR]   (HF_TOKEN is sent when set; both repos are public)
 set -euo pipefail
@@ -10,7 +11,7 @@ if [[ "${1:-}" == drafter ]]; then
   DIR="${2:-$DRAFTER_DIR}"
   REPO="$DRAFTER_REPO"
   REV="$DRAFTER_REV"
-  FILES=(config.json README.md "$DRAFTER_NAME")
+  if [[ "$DRAFTER" == temet ]]; then FILES=(config.json "$TEMET_HOTVOCAB_NAME" "$DRAFTER_NAME"); else FILES=(config.json README.md "$DRAFTER_NAME"); fi
 else
   DIR="${1:-$MODEL_DIR}"
   REPO="${HF_REPO:-thinkingmachines/Inkling-2-Mini}"

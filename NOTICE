@@ -15,7 +15,8 @@ TensorFold
   in scripts/config.sh; the image carries that build in /opt/tensorfold and TensorFold's LICENSE, LICENSES/, NOTICE and
   THIRD_PARTY_NOTICES.md in /opt/tensorfold/share/doc/tensorfold. The files in patches/ modify TensorFold's source and
   are applied to it with git apply before the build. The changes in patches/ are this project's work, written by
-  MiaAI-Lab (Mia's AI Lab), under the Apache License, Version 2.0; the TensorFold code they modify, and quote as diff context, stays
+  MiaAI-Lab (Mia's AI Lab), under the Apache License, Version 2.0, except patches 0029-0030, 0051-0052 and 0055-0061,
+  which are plotarmordev's work under the same license; the TensorFold code they modify, and quote as diff context, stays
   under TensorFold's licenses: Apache-2.0, and for code written before 0.6.0 also its MIT notice (TensorFold's
   LICENSES/MIT.txt), so keep TensorFold's NOTICE and this copyright and permission notice with any copy of a patched tree:
 
@@ -79,6 +80,13 @@ Inkling-2-Mini-DFlash2 (a local folder; not included in this repository or its i
   scripts/config.sh and scripts/prepare.sh checks its SHA-256; it is mounted read-only into the container. Nothing of
   it is copied, modified or redistributed by this project. DFlash (https://github.com/z-lab/dflash, MIT) is the method
   it follows.
+
+Temet-Inkling-2-Mini (a local folder; not included in this repository or its image)
+  https://huggingface.co/plotarmordev/Temet-Inkling-2-Mini by plotarmordev, Apache License, Version 2.0. A
+  Semi-AR block-causal DFlash2 draft model for Inkling 2 Mini, served when DRAFTER=temet. It follows DFlash
+  (https://github.com/z-lab/dflash, MIT) and extends the layout of incoai/Inkling-2-Mini-DFlash2 (Apache License,
+  Version 2.0). scripts/fetch.sh downloads it and scripts/prepare.sh checks the SHA-256 of its three files; it is
+  mounted read-only into the container. Nothing of it is copied, modified or redistributed by this project.
 
 knapcio/Inkling-2-Mini-1x-DGX-Spark
   https://github.com/knapcio/Inkling-2-Mini-1x-DGX-Spark by knapcio, MIT License. Patch 0032 embeds the first 65,536

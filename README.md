@@ -21,6 +21,8 @@ structured output and tool calling (`libtfgrammar.so`).
 
 > **New in v3.5:** patch `0050`, the stray-call rescue, by professorpalmer ([kintsugi-method](https://github.com/professorpalmer/kintsugi-method/)). When a request declares no tools and the model writes its code as a tool call anyway, you now get it back as code you can run. In long agent tests it went from 3 of 384 checkpoints passing to 130 of 384. Details and results: [docs/patch-0050-stray-call-rescue.md](docs/patch-0050-stray-call-rescue.md).
 
+> **Opt-in, on top of v3.5: patches `0055`–`0061`** add a second draft model, [Temet-Inkling-2-Mini](https://huggingface.co/plotarmordev/Temet-Inkling-2-Mini) (`DRAFTER=temet`), a Semi-AR block-causal DFlash2 drafter, the switches it needs, and an opt-in FP8 context ring that shrinks the drafter's context memory. The default recipe keeps its draft model and its settings. Its one visible change is that the DFlash2 draft head's 64K hot vocabulary now uses a second, newer list (`TF_INKLING2_HOTVOCAB_V1=1` restores the first). Patch `0057` also fixes the stock draft model in three ways: a hold no longer reads context rows that a rewind has overwritten, a draft step with a non-finite score is reported instead of priced, and a sampled tie at a very low temperature no longer always takes the first candidate. Greedy replies do not change under any of these. Two more changes you will not see in replies: the buffer that holds a slot's tapped rows grows from 8 to 16 rows (147 KB a slot), and a draft model that fails to load now ends in its error instead of a double free. See [Temet drafter](#temet-drafter-draftertemet).
+
 - **Model:** a looped mixture of experts.
   - 26.4B parameters in total, 3.4B active (~5.4B effective).
   - 24 physical layers; the middle 12 run 3×, so a token takes 48 visits.
@@ -50,6 +52,49 @@ structured output and tool calling (`libtfgrammar.so`).
   - Structured output and `tool_choice`.
   - FP8 attention projections (`TF_INKLING2_ATTN_FP8=1`), Blackwell native FP4/MXFP8 prefill tensor cores (`TF_INKLING2_PREFILL_TC=1`), and FP8 tensor-core prompt attention projections (`TF_INKLING2_ATTN_FP8_TC=1`).
 - **One command:** `./start.sh` downloads the weights, builds the `sm_121` image on the first run and starts the server; `./stop.sh` stops it.
+
+## Temet drafter (`DRAFTER=temet`)
+
+`DRAFTER=temet ./start.sh restart` serves the same checkpoint with [Temet-Inkling-2-Mini](https://huggingface.co/plotarmordev/Temet-Inkling-2-Mini) as the draft model: a Semi-AR block-causal DFlash2 drafter (5 layers, hidden 2,304, FFN 6,912, taps at visits 5, 23, 41 and 48), 1.00 GB, Apache-2.0. `scripts/fetch.sh drafter` downloads its three files and `scripts/prepare.sh` checks the SHA-256 of each. The `r1` revision of the same repository is a second variant, tuned for short chat and lookup instead of long context; it gets its own folder: `DRAFTER=temet DRAFTER_REV=r1 ./start.sh restart`.
+
+For greedy decoding and keyed races, this drafter proposes one, two or three 8-token blocks, each conditioned on the tokens the block before it committed. For sampled block verification it proposes at most seven tokens in one block, so later scores cannot influence whether the target verifies an earlier draw. With `DRAFTER=temet` the server also sets `TF_INKLING2_DFLASH2_NVFP4=1` (the drafter's backbone packed to NVFP4 as it loads: about 0.87 GB less memory) and `TF_INKLING2_SEMIAR_LOWSYNC=1`; set either to `0` to turn it off. In greedy decoding the drafter only proposes and the target verifies every token, so replies are the same as with drafting off. In sampled decoding a reply follows the target's distribution exactly, as before; under block verification it depends on the draft model, as it does for any draft model.
+
+Measured on one DGX Spark (GB10): 128 held-out prose prompts of 256 tokens, thinking off, one stream, `--context 32768 --kv-cache fp8`.
+
+| Draft model and context window | `T=0` (tokens a second) | `T=0.7`, `top_p=0.95` (tokens a second) |
+| --- | ---: | ---: |
+| none (`DRAFTS=0`) | 49.7 | 47.5 |
+| Temet `r1`, stock 2,048-row BF16 window | 72.1 | 67.5 |
+| Temet `main`, FP8 context ring of 1,024 rows + a 64-row sink | 72.1 | 67.7 |
+
+The two Temet rows change the draft weights and the context window together, so they are not a comparison of the two variants with each other. Across that day's runs on the same engine (these prompts at both temperatures, five long prompts and three cached 8-stream waves, 1,427 replies in all) every drafted reply matched the no-drafter reply token for token, at `T=0` and at `T=0.7` with `top_p=0.95` and `top_k` off, same seed: a rule that verifies by the keyed race.
+
+Honest attribution: those two rows come from an engine build that also carried my later decode-kernel patches, which are not part of this series, and an earlier build of the FP8 context ring, which patch `0061` brings over onto this recipe. Most of the speed over `DRAFTS=0` is the drafter itself, not engine work. I have not yet timed exactly this series against the stock DFlash2 draft model in one matched run, so I claim no speed-up over `DRAFTER=dflash2` here; that comparison is the next run.
+
+### The drafter's FP8 context ring (`TF_INKLING2_TEMET_RING_W`)
+
+Patch `0061` can keep the drafter's context in FP8 instead of the stock 2,048-row BF16 window. It is off unless set:
+
+```bash
+DRAFTER=temet TF_INKLING2_TEMET_RING_W=1024 TF_INKLING2_TEMET_RING_SINK=64 ./start.sh restart   # 11.51 MB a stream
+DRAFTER=temet TF_INKLING2_TEMET_RING_W=2048 TF_INKLING2_TEMET_RING_SINK=0 ./start.sh restart    # 21.65 MB a stream
+```
+
+| Setting | Drafter context a stream | Against the stock window |
+| --- | ---: | ---: |
+| stock window, 2,048 rows BF16 | 41.94 MB | 1.0× |
+| `128` + sink `64` | 2.05 MB | 20.5× smaller |
+| `512` + sink `64` | 6.10 MB | 6.9× smaller |
+| `1024` + sink `64` | 11.51 MB | 3.64× smaller |
+| `2048`, sink `0` | 21.65 MB | 1.94× smaller |
+
+The figures count a stream's committed context rows only, keys and values with the exact anchor rows the ring keeps (the figure the server logs); the drafter's weights are the same with the ring on or off.
+
+Only rows the target has verified go into the ring. A greedy reply is the same reply with the ring on or off, token for token. A sampled reply follows the target's distribution exactly, as before: under a rule that verifies by the keyed race (`top_p` below 1 with `top_k` off) it is also the no-drafter reply token for token, and under block verification it depends on the draft model's proposals, as it does for any draft model. The ring belongs to the DFlash2 drafter, so it should serve the stock draft model as well; I have only run it with Temet.
+
+On one DGX Spark, `--context 32768 --kv-cache fp8`, tensor-core prefill off. The control is Temet `r1` on the stock window. With the same `r1` weights on a `2048` ring, single-stream prose decode stayed within 0.3% of the control and three 32K prompts gained 3.16% (91.26 against 88.46 tokens a second). With Temet `main` weights on the ring, single-stream prose decode also stayed within 0.3% of the control (72.08 against 72.12 tokens a second at `1024 + 64`, `T=0`), and three 32K prompts reached 91.85 at `1024 + 64` and 94.73 at `2048`; those two change the draft weights and the window together, and 94.73 is 3.80% above the same ring with `r1`. Active memory fell by 29.88 MB at one stream and 242.9 MB at eight with `1024 + 64`. Every drafted reply in those runs matched the no-drafter reply token for token (at `T=0`, and at `T=0.7` with `top_p=0.95` and `top_k` off: a rule that verifies by the keyed race). Honest attribution: those runs come from an engine build that also carried my later decode-kernel and prompt-cache patches, which are not in this series, so the speed figures are not this patch's alone. In this series a prompt resumed from the prompt cache starts its turn with an empty ring, because snapshots do not carry it yet, so I claim nothing for cached multi-turn here.
+
+`windows\build.ps1` applies the same patches, so `.\windows\start.ps1 -Drafter <Temet folder>` should serve it on an RTX Spark as well; I have not run it there.
 
 ## Performance
 
@@ -397,7 +442,7 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh). Override them fro
 | `CONTEXT` | `262144` | prompt + reply window a stream (up to `1048576`) |
 | `KV_DTYPE` | `fp8` | target KV cache: `fp8` or `bf16` (exact) |
 | `DRAFTS` | `1` | `1`: draft with `DRAFTER`; `0`: `--no-drafts` |
-| `DRAFTER` | `dflash2` | `dflash2`: the DFlash2 draft model (`--drafter /models/draft`); `dspark`: the checkpoint's DSpark head (`--drafter /models/ink`) |
+| `DRAFTER` | `dflash2` | `dflash2`: the DFlash2 draft model (`--drafter /models/draft`); `temet`: the Temet Semi-AR DFlash2 draft model (`--drafter /models/draft`); `dspark`: the checkpoint's DSpark head (`--drafter /models/ink`) |
 | `DRAFTER_DIR` | `$HOME/models/hf/Inkling-2-Mini-DFlash2` | DFlash2 folder (auto-fetched), mounted read-only at `/models/draft` |
 | `VISION` | `1` | `1`: Inkling 2 vision tower (`--vision`, ~0.59 GiB, PNG/JPEG/WebP); `0`: text only |
 | `VISION_URLS` | `0` | `1`: also fetch http(s) image URLs (`--vision-urls`); `data:` URLs always work |
@@ -432,7 +477,7 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh). Override them fro
 - **Exact serial reference:** `"draft": false` on any request turns drafting off. Drafted replies match `"draft": false` token for token.
 - **Admission:** when all `PARALLEL` slots are full, new requests are rejected rather than queued.
 
-## Patches (`patches/0001`–`0054`)
+## Patches (`patches/0001`–`0061`)
 
 Applied in order onto TensorFold `dc2ca8a1` (PR #4441) by `scripts/prepare.sh`:
 
@@ -457,6 +502,8 @@ Applied in order onto TensorFold `dc2ca8a1` (PR #4441) by `scripts/prepare.sh`:
 | `0051`–`0052` | Native Windows on ARM (`windows/`): route monotonic clock reads through TensorFold's `sys.c` and add `@alignCast` for DXGI COM vtable entries on ARM64 (no change on Linux) |
 | `0053` | Opt-in block-max draws from the lossless bf16x head. Set `TF_INKLING2_CERT_HEAD=fuse ./start.sh` for greedy and sampled `top_k=1..64` decode and verification. Each 128-token block records its best score. For top-k, the sampler reads scores from at most k winning blocks and exports the kept law when DFlash2 requests it. In this mode the FP8 lazy-head proxy is omitted. Masked rows, whole-vocabulary draws, and batches outside the supported range use the full head. [Demonstration and measurements](https://github.com/bbopen/exact-lm-head) |
 | `0054` | Required tool calls: `tool_choice` `required` or a named function allows at most one thinking block before the call (it allowed any number). A model that wanted to answer in text, which the grammar bans there, opened thinking block after block until `max_tokens`: asked again for a required call after a tool result ("What is 7 times 8?", calculator -> 56) it thought for 4,096 tokens and returned nothing; with `0054` it calls a tool in ~2 s. Grammar only (`inkling_structure.zig`); `auto`, structured output and plain chat are unchanged |
+| `0055`–`0060` | **Opt-in drafters and drafter switches (on top of v3.5):** `0055` adaptive 16-token blocks with FineLanding, for draft models that declare `block_size` 16 (`TF_INKLING2_FINE_LANDING`); `0056` an opt-in suffix-copy drafter and a 32-row verify window (`TF_INKLING2_SUFFIX_DRAFT`); `0057` the Semi-AR block-causal DFlash2 drafter that `DRAFTER=temet` serves; `0058` an NVFP4 drafter backbone and low-sync Semi-AR passes (`TF_INKLING2_DFLASH2_NVFP4`, `TF_INKLING2_SEMIAR_LOWSYNC`, both off unless set); `0059` a second 64K hot vocabulary for the DFlash2 draft head (`TF_INKLING2_HOTVOCAB_V1=1` restores the first, `TF_INKLING2_HOTVOCAB_FILE` loads another); `0060` a DFlash2 checkpoint declares its tap plan (`target_layer_ids` in `dflash_config` or at the top level: `[5, 23, 41, 48]`, the stock plan and the default when absent, or `[42, 44, 46, 48]`), and a draft model that fails to load ends in its error instead of a double free. With the stock draft model and the switches off, every new path is keyed off; the buffer that holds a slot's tapped rows grows from 8 to 16 rows (147 KB a slot) |
+| `0061` | An opt-in FP8 context ring for the DFlash2 drafter (`TF_INKLING2_TEMET_RING_W` = `128`, `256`, `512`, `1024` or `2048`, `TF_INKLING2_TEMET_RING_SINK` = `0` or `64`, both off by default and rows of the engine's strict environment table). Each layer's committed keys and values are stored as FP8 E4M3 rows in a ring a stream, so a stream's drafter context takes 11.51 MB at `1024 + 64` (3.64× less) and 21.65 MB at `2048`, against 41.94 MB for the stock BF16 window; the drafter's weights are the same. The kernels sit in their own image; prompt-cache snapshots do not carry the ring in this patch |
 
 
 ### v3.5 (`0050`): stray-call rescue

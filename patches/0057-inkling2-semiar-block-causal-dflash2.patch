@@ -1,0 +1,2859 @@
+From 5a10b71e2d11469f0fd3142f2a20db12acc3b6b2 Mon Sep 17 00:00:00 2001
+From: plotarmordev <plotarmordev@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 10:03:00 +0000
+Subject: [PATCH] inkling2: Semi-AR block-causal DFlash2 drafter
+ (SemiARBlockCausalDFlash2 checkpoints)
+
+I add a loader and kernels for SemiARBlockCausalDFlash2 draft checkpoints:
+five layers over the target's taps, a causal token injector that feeds each
+block its own tokens, a two-tap dynamic convolution with a carry across
+blocks, and one, two or three 8-token blocks a pass. The number of blocks
+adapts to what the stream has been accepting (thresholds tau1 and tau2),
+and the target verifies every block, so a greedy reply does not change. A
+sampled reply follows the target's distribution exactly. I limit block
+verification to the first seven proposals: later passes see those draws
+and cannot safely price them. Keyed races can still use all three passes.
+
+Three fixes also reach the stock DFlash2 drafter. Both selectors take
+their sampled pick over the capped scores centred on the row's maximum,
+the values the exported law already used: uncentred, a very low
+temperature rounded the keyed noise away and every tie went to the first
+candidate. A nonfinite adjusted score under finite head logits (a
+poisoned successor row) is now reported like an invalid row, so the walk
+keeps its last valid predecessor and no NaN law reaches verification; a
+draft law without mass keeps the keyed race's tokens. And a hold no longer
+reads rows that an overlapping absorb has overwritten: mini_dflash_ring.zig
+keeps the context ring's frontier at the previous eviction boundary, so a
+rewind of three or more rows does not attend to a row the discarded tail
+left in a slot.
+
+--drafter <folder> picks the drafter up from the checkpoint's
+`architecture`. A stock DFlash2 or DSpark drafter loads and runs as
+before: none of the Semi-AR scratch, weights or kernels is allocated.
+
+Switches: TF_INKLING2_SEMIAR_MAX_BLOCKS (3), TF_INKLING2_SEMIAR_MAX_STREAMS (4),
+TF_INKLING2_SEMIAR_HIGH_C_BLOCKS (1), TF_INKLING2_SEMIAR_TAU1 (0.50),
+TF_INKLING2_SEMIAR_TAU2 (0.50) and TF_INKLING2_DFLASH2_LOG (a pass log).
+---
+ zig/kernels/cuda/inkling2/dflash.cu           | 387 ++++++++-
+ zig/src/families/inkling2/host_test.zig       |   4 +
+ zig/src/families/inkling2/inkling2.zig        |   2 +
+ zig/src/families/inkling2/mini_backend.zig    |  38 +-
+ zig/src/families/inkling2/mini_bv.zig         |  85 +-
+ zig/src/families/inkling2/mini_dflash.zig     | 759 +++++++++++++++---
+ zig/src/families/inkling2/mini_dflash_b16.zig |   8 +-
+ .../families/inkling2/mini_dflash_ring.zig    |  73 ++
+ .../families/inkling2/mini_dflash_semiar.zig  | 686 ++++++++++++++++
+ zig/src/families/inkling2/mini_native.zig     |   8 +-
+ zig/tests/inkling2_dflash_top.py              | 212 +++++
+ 11 files changed, 2107 insertions(+), 155 deletions(-)
+ create mode 100644 zig/src/families/inkling2/mini_dflash_ring.zig
+ create mode 100644 zig/src/families/inkling2/mini_dflash_semiar.zig
+ create mode 100644 zig/tests/inkling2_dflash_top.py
+
+diff --git a/zig/kernels/cuda/inkling2/dflash.cu b/zig/kernels/cuda/inkling2/dflash.cu
+index ee84ccac2..95ef82256 100644
+--- a/zig/kernels/cuda/inkling2/dflash.cu
++++ b/zig/kernels/cuda/inkling2/dflash.cu
+@@ -15,6 +15,8 @@ constexpr int GROUP = 16;  // channels sharing one dynamic tap weight
+ constexpr int CH = 16;     // key chunks of the chunked attention
+ constexpr int RANK = 256;
+ constexpr int TOP = 16;
++constexpr int SEMI_LAYERS = 5;
++constexpr int SEMI_COMMIT_CAP = 16;  // up to 2 committed mini-blocks (C_0, C_1) of 8 rows each
+ 
+ __device__ __forceinline__ float bf(__nv_bfloat16 x) { return __bfloat162float(x); }
+ __device__ __forceinline__ __nv_bfloat16 tobf(float x) { return __float2bfloat16_rn(x); }
+@@ -25,6 +27,21 @@ __device__ __forceinline__ __nv_bfloat16* ringK(uint64_t base, int layer) {
+ }
+ __device__ __forceinline__ __nv_bfloat16* ringV(uint64_t base, int layer) { return ringK(base, layer) + (long long)WIN * KVW; }
+ 
++// Semi-AR per-stream state layout:
++//   [0 .. SEMI_LAYERS * 2 * SEMI_COMMIT_CAP * KVW) bf16: committed K then V per layer ([SEMI_COMMIT_CAP][KVW] each)
++//   [after KV ..): ping-pong conv boundary carry [2][SEMI_LAYERS][4][C] bf16 (sides: 0=attn_in, 1=attn_out, 2=mlp_in, 3=mlp_out)
++__device__ __forceinline__ __nv_bfloat16* semiK(uint64_t base, int layer) {
++    return reinterpret_cast<__nv_bfloat16*>(base) + (long long)layer * 2 * SEMI_COMMIT_CAP * KVW;
++}
++__device__ __forceinline__ __nv_bfloat16* semiV(uint64_t base, int layer) {
++    return semiK(base, layer) + (long long)SEMI_COMMIT_CAP * KVW;
++}
++__device__ __forceinline__ __nv_bfloat16* semiConv(uint64_t base, int buf_idx, int layer, int side, int C) {
++    const long long kv_elems = (long long)SEMI_LAYERS * 2 * SEMI_COMMIT_CAP * KVW;
++    const long long slot = ((long long)buf_idx * SEMI_LAYERS + layer) * 4 + side;
++    return reinterpret_cast<__nv_bfloat16*>(base) + kv_elems + slot * C;
++}
++
+ // Qwen3's per-head RMSNorm then rotate-half RoPE of one head (64 threads: dims d and d + 64), to out.
+ __device__ __forceinline__ void normRope(const __nv_bfloat16* x, const __nv_bfloat16* w, float eps, long long pos, float theta,
+                                          __nv_bfloat16* out, float* red) {
+@@ -356,7 +373,11 @@ __device__ void takeBest(float* sv, int* si, int n, float* rv, int* ri, float* o
+             if (better(rv[k], ri[k], rv[best], ri[best])) best = k;
+         *outv = rv[best];
+         *outi = ri[best];
+-        if (ri[8 + best] >= 0) sv[ri[8 + best]] = -INFINITY;
++        const int slot = ri[8 + best];
++        if (slot >= 0) {
++            sv[slot] = -INFINITY;
++            si[slot] = 0x7fffffff;
++        }
+     }
+     __syncthreads();
+ }
+@@ -372,7 +393,8 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2d_top16_part(const __nv
+     const int r = blockIdx.x, c0 = blockIdx.y * CHUNK_COLS;
+     const int n = min(CHUNK_COLS, cols - c0);
+     for (int j = threadIdx.x; j < n; j += blockDim.x) {
+-        sv[j] = bf(logits[(long long)r * cols + c0 + j]);
++        const float v = bf(logits[(long long)r * cols + c0 + j]);
++        sv[j] = isfinite(v) ? v : -INFINITY;
+         si[j] = c0 + j;
+     }
+     __syncthreads();
+@@ -382,7 +404,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2d_top16_part(const __nv
+ 
+ // Single-load two-pass radix top-16 per 4096-logit chunk: exact same (value, id) order as tf_ink2d_top16_part.
+ __device__ __forceinline__ uint16_t bf16Ord(uint16_t b) {
+-    if ((b & 0x7FFFu) > 0x7F80u) return 0u;           // NaN below -inf
++    if ((b & 0x7FFFu) >= 0x7F80u) return 0u;          // all nonfinite values sort last
+     if (b == 0x8000u) return 0x8000u;                 // -0.0 equals +0.0
+     return (b & 0x8000u) ? static_cast<uint16_t>(~b) : static_cast<uint16_t>(b | 0x8000u);
+ }
+@@ -396,7 +418,8 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2d_top16_part_radix(cons
+     __shared__ float cand_v[TOP];
+     __shared__ int cand_i[TOP];
+     const int tid = threadIdx.x, r = blockIdx.x, c0 = blockIdx.y * CHUNK_COLS;
+-    const int n = min(CHUNK_COLS, cols - c0);
++    const int count = min(CHUNK_COLS, cols - c0);
++    const int n = max(count, TOP);  // pad short tails so every rank has a distinct column
+     const uint16_t* row = reinterpret_cast<const uint16_t*>(logits) + (long long)r * cols + c0;
+ 
+     uint16_t raw[16], key[16];
+@@ -406,9 +429,9 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2d_top16_part_radix(cons
+     for (int u = 0; u < 16; ++u) {
+         const int j = tid + u * 256;
+         if (j < n) {
+-            const uint16_t b = row[j];
+-            raw[u] = b;
++            const uint16_t b = j < count ? row[j] : 0xFF80u;
+             const uint16_t k = bf16Ord(b);
++            raw[u] = k ? b : 0xFF80u;  // rank -inf ties by column, never compare NaNs
+             key[u] = k;
+             atomicAdd(&hist[k >> 8], 1u);
+         } else {
+@@ -509,7 +532,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2d_top16_part_radix(cons
+ // out [R][2 * TOP]: 16 ids, then their values' bits, best first. grid (R), 256 threads; chunks <= 64.
+ // ids (optional, ascending): the head's rows' target ids, a hot-vocabulary head's local index mapped back after the
+ // ranking (ascending, so a tie still keeps the lower target id).
+-extern "C" __global__ void __launch_bounds__(256) tf_ink2d_top16_merge(const float* __restrict__ pv, const int* __restrict__ pi, int chunks,
++extern "C" __global__ void __launch_bounds__(256) tf_ink2d_top16_merge(const float* __restrict__ pv, const int* __restrict__ pi, int cols,
+                                                                        const unsigned* __restrict__ ids, int* __restrict__ out) {
+     __shared__ float sv[64 * TOP];
+     __shared__ int si[64 * TOP];
+@@ -517,7 +540,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2d_top16_merge(const flo
+     __shared__ int ri[16];
+     __shared__ float ov[TOP];
+     __shared__ int oi[TOP];
+-    const int r = blockIdx.x, n = chunks * TOP;
++    const int r = blockIdx.x, n = ((cols + CHUNK_COLS - 1) / CHUNK_COLS) * TOP;
+     for (int j = threadIdx.x; j < n; j += blockDim.x) {
+         sv[j] = pv[(long long)r * n + j];
+         si[j] = pi[(long long)r * n + j];
+@@ -526,7 +549,9 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2d_top16_merge(const flo
+     for (int t = 0; t < TOP; ++t) takeBest(sv, si, n, rv, ri, ov + t, oi + t);
+     if (threadIdx.x < TOP) {
+         const int i = oi[threadIdx.x];
+-        out[r * 2 * TOP + threadIdx.x] = ids != nullptr ? static_cast<int>(ids[i]) : i;
++        // Reject the whole row before mapping any local column through the hot vocabulary.
++        const bool invalid = __any_sync(0xffffu, (unsigned)i >= (unsigned)cols || !isfinite(ov[threadIdx.x]));
++        out[r * 2 * TOP + threadIdx.x] = invalid ? -1 : (ids != nullptr ? static_cast<int>(ids[i]) : i);
+         out[r * 2 * TOP + TOP + threadIdx.x] = __float_as_int(ov[threadIdx.x]);
+     }
+ }
+@@ -560,6 +585,32 @@ __device__ __forceinline__ float race_u(unsigned long long seed, unsigned pos, u
+ }
+ }  // namespace
+ 
++// Uniform across the CTA. Report DraftNonfinite through the walk, never through a codebook index.
++__device__ __forceinline__ void rejectRow(int* walk, float* chances, int t) {
++    if (threadIdx.x == 0) {
++        walk[t] = -1;
++        chances[t] = 0.f;
++    }
++    __syncthreads();
++}
++__device__ __forceinline__ bool invalidRow(const int* cand, int r, int* walk, float* chances, int t) {
++    if (cand[r * 2 * TOP] >= 0) return false;
++    rejectRow(walk, chances, t);
++    return true;
++}
++
++// The same report for a nonfinite adjusted score (one NaN in a successor row under finite logits), called by every
++// thread after the score barrier: the walk keeps its last valid predecessor, and the step's chance and law are never
++// exported. A NaN law would otherwise verify as an all-zero one.
++__device__ __forceinline__ bool invalidScores(const float* sc, int* walk, float* chances, int t) {
++    for (int c = 0; c < TOP; ++c) {
++        if (isfinite(sc[c])) continue;
++        rejectRow(walk, chances, t);
++        return true;
++    }
++    return false;
++}
++
+ // The candidate selector's greedy path for stream s: row t's candidate maximizing logit + <pred[prev] * g[t], succ[c]>,
+ // prev the anchor (ids[s * 8]) then the path so far; walk[0..7] written (the anchor, then the drafts), and after them in
+ // the walk fp32 [8] each draft's chance (softmax over the 16 at temperature 1 of the soft-capped scores: cap * tanh(score /
+@@ -585,6 +636,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2d_select(const int* __r
+     __syncthreads();
+     for (int t = 1; t < block; ++t) {
+         const int r = s * block + t;
++        if (invalidRow(cand, r, walk, chances, t)) continue;
+         const int prev = prev_s;
+         pg[tid] = bf(pred[(long long)prev * RANK + tid]) * g[(long long)r * RANK + tid];
+         __syncthreads();
+@@ -598,14 +650,19 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2d_select(const int* __r
+             if (lane == 0) sc[c] = __int_as_float(cand[r * 2 * TOP + TOP + c]) + d;
+         }
+         __syncthreads();
++        if (invalidScores(sc, walk, chances, t)) continue;
+         if (tid == 0) {
+             const DraftKey k = keys != nullptr ? keys[s] : DraftKey{0, 0.0f, 0};
+             int best = 0;
++            float hi = -INFINITY;
+             if (k.inv_t > 0.0f) {
++                // The capped scores about their maximum first: uncentered, a low temperature rounds the noise away
++                // and every tie goes to the first candidate. The law below is taken over these same centered values.
++                for (int c = 0; c < TOP; ++c) hi = fmaxf(hi, cap * tanhf(sc[c] / cap));
+                 float bestv = -INFINITY;
+                 for (int c = 0; c < TOP; ++c) {
+                     const unsigned id = static_cast<unsigned>(cand[r * 2 * TOP + c]);
+-                    const float v = cap * tanhf(sc[c] / cap) * k.inv_t - logf(-logf(race_u(k.seed, k.pos + static_cast<unsigned>(t - 1), id)));
++                    const float v = (cap * tanhf(sc[c] / cap) - hi) * k.inv_t - logf(-logf(race_u(k.seed, k.pos + static_cast<unsigned>(t - 1), id)));
+                     if (v > bestv) {
+                         bestv = v;
+                         best = c;
+@@ -620,11 +677,9 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2d_select(const int* __r
+                 // the race's law: softmax of the scaled soft-capped scores. The chance: the max probability at T = 1 of
+                 // the head's own 16 logits, before the selector's correction by the previous draft. The block pass
+                 // never reads the drafts, so the verify widths the chances choose depend on the context alone.
+-                float hi = -INFINITY, hh = -INFINITY;
+-                for (int c = 0; c < TOP; ++c) {
+-                    hi = fmaxf(hi, cap * tanhf(sc[c] / cap));
++                float hh = -INFINITY;
++                for (int c = 0; c < TOP; ++c)
+                     hh = fmaxf(hh, cap * tanhf(__int_as_float(cand[r * 2 * TOP + TOP + c]) / cap));
+-                }
+                 float z1 = 0.f, zt = 0.f;
+                 for (int c = 0; c < TOP; ++c) {
+                     const float a = cap * tanhf(sc[c] / cap);
+@@ -657,3 +712,307 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2d_select(const int* __r
+         __syncthreads();
+     }
+ }
++
++// ---------------------------------------------------------------------------
++// Semi-AR Block-Causal DFlash2 kernels:
++//   - tf_ink2d_tok_inject: zero-init residual CausalTokenInjector building [C_{m-1} (0..7), D_m (8..15)]
++//   - tf_ink2d_conv_carry: 2-tap causal dynamic conv with optional ping-pong boundary carry at t == 0 / t == 7
++//   - tf_ink2d_attn_part_semiar: shared-tile block-causal attention over [ctx, k_commit, C_{m-1}, D_m]
++//   - tf_ink2d_norm_slice: RMSNorm extracting only the 8 draft rows D_m from [C_{m-1}, D_m] for the LM head
++//   - tf_ink2d_select_semiar: candidate_selector greedy/keyed/BV walk across Pass 0 (7), Pass 1 (8), Pass 2 (8)
++// All five kernels are additive siblings: standard DFlash2 b8/b16 never launches them (0 overhead).
++// ---------------------------------------------------------------------------
++
++// Builds 16 rows/stream in `out` ([C_{m-1} (0..7), D_m (8..15)]):
++//   t >= 8:               emb_mask[c]
++//   t == 0 && skip_slot0: emb_tok[s * 8 + 0, c] (raw anchor emb(x_a) on Pass 1)
++//   else:                 (1 - tanh(mask_gate[c])) * emb_mask[c] + tanh(tok_gate[c]) * (emb_tok + proj_tok)
++// grid (S * 16), 256 threads.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2d_tok_inject(
++    const __nv_bfloat16* __restrict__ emb_mask, const __nv_bfloat16* __restrict__ emb_tok,
++    const __nv_bfloat16* __restrict__ proj_tok, const __nv_bfloat16* __restrict__ tok_gate,
++    const __nv_bfloat16* __restrict__ mask_gate, __nv_bfloat16* __restrict__ out, int C, int skip_slot0) {
++    const int r = blockIdx.x;
++    const int s = r >> 4, t = r & 15;
++    __nv_bfloat16* dst = out + (long long)r * C;
++    if (t >= 8) {
++        for (int c = threadIdx.x; c < C; c += blockDim.x) dst[c] = emb_mask[c];
++        return;
++    }
++    const __nv_bfloat16* et = emb_tok + ((long long)s * 8 + t) * C;
++    if (skip_slot0 != 0 && t == 0) {
++        for (int c = threadIdx.x; c < C; c += blockDim.x) dst[c] = et[c];
++        return;
++    }
++    const __nv_bfloat16* pt = proj_tok + ((long long)s * 8 + t) * C;
++    for (int c = threadIdx.x; c < C; c += blockDim.x) {
++        const float tg = tanhf(bf(tok_gate[c]));
++        const float mg = tanhf(bf(mask_gate[c]));
++        const float adapted = bf(et[c]) + bf(pt[c]);
++        dst[c] = tobf((1.0f - mg) * bf(emb_mask[c]) + tg * adapted);
++    }
++}
++
++// Semi-AR 2-tap causal dynamic conv over 16-row blocks ([C_{m-1} (0..7), D_m (8..15)]) with optional boundary carry:
++//   - t == 0 reads `in_buf` (>= 0) from `semiConv(semi_states[s], in_buf, layer, side, C)` (or 0 if in_buf < 0)
++//   - t == 7 writes raw `z[r]` into `semiConv(semi_states[s], out_buf, layer, side, C)` when out_buf >= 0
++//   - t == 8 (`D_m[0]`) naturally reads `z[r - 1] = C_{m-1}[7]` for exact cross-block conv continuity!
++//   - in_buf != out_buf (ping-pong) guarantees zero cross-block race.
++// grid (S * 16), 256 threads.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2d_conv_carry(
++    const __nv_bfloat16* __restrict__ z, const __nv_bfloat16* __restrict__ dyn,
++    int which, const __nv_bfloat16* __restrict__ base, __nv_bfloat16* __restrict__ out,
++    int add, int C, const uint64_t* __restrict__ semi_states, int layer, int side, int in_buf, int out_buf) {
++    const int r = blockIdx.x, s = r >> 4, t = r & 15, groups = C / GROUP;
++    const __nv_bfloat16* dr = dyn + (long long)r * 4 * groups + which * 2 * groups;
++    const __nv_bfloat16* z_cur = z + (long long)r * C;
++    const __nv_bfloat16* z_prev =
++        (t > 0) ? (z + (long long)(r - 1) * C) : (in_buf >= 0 ? semiConv(semi_states[s], in_buf, layer, side, C) : nullptr);
++    __nv_bfloat16* carry_dst = (t == 7 && out_buf >= 0) ? semiConv(semi_states[s], out_buf, layer, side, C) : nullptr;
++    for (int c = threadIdx.x; c < C; c += blockDim.x) {
++        const int g = c / GROUP;
++        const __nv_bfloat16 zc = z_cur[c];
++        if (carry_dst != nullptr) carry_dst[c] = zc;
++        float y = (bf(base[c]) + bf(dr[g])) * bf(zc);
++        if (z_prev != nullptr) y += (bf(base[C + c]) + bf(dr[groups + g])) * bf(z_prev[c]);
++        __nv_bfloat16* o = out + (long long)r * C + c;
++        *o = add ? tobf(bf(*o) + bf(tobf(y))) : tobf(y);
++    }
++}
++
++// Semi-AR shared-tile block-causal attention for Pass m >= 1 (16 rows/stream = [C_{m-1} (0..7), D_m (8..15)]):
++//   - Keys: [ctx ring (lo0..anchor-1), past_commit cached C_0..C_{m-2}, cur C_{m-1} (0..7), cur D_m (8..15)]
++//   - Strict causality: rows j < 8 (C_{m-1}) mask out cur D_m (keys >= n_ctx + past_commit + 8)!
++//   - Rows j >= 8 (D_m) attend to ctx + past_commit + C_{m-1} + bidirectional D_m.
++//   - When c == 0 && save_commit != 0: warps j = 0..7 commit C_{m-1}'s K/V into semiK/semiV[past_commit + j] (race-free!).
++// grid (S, KVH, CH), 512 threads (16 warps, one warp per row j in 0..15).
++extern "C" __global__ void __launch_bounds__(512) tf_ink2d_attn_part_semiar(
++    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kb, const __nv_bfloat16* __restrict__ vb,
++    const uint64_t* __restrict__ rings, const long long* __restrict__ starts, const long long* __restrict__ froms,
++    const uint64_t* __restrict__ semi_states, int layer, float scale, float* __restrict__ pm, float* __restrict__ pl,
++    float* __restrict__ pacc, int past_commit, int save_commit) {
++    constexpr int TK = 16;
++    __shared__ __nv_bfloat16 sm_k[TK][HD];
++    __shared__ __nv_bfloat16 sm_v[TK][HD];
++    const int s = blockIdx.x, kh = blockIdx.y, c = blockIdx.z;
++    const int tid = threadIdx.x, j = tid >> 5, lane = tid & 31;
++    const int r = s * 16 + j;
++    const uint64_t sstate = semi_states[s];
++    __nv_bfloat16* sK = semiK(sstate, layer);
++    __nv_bfloat16* sV = semiV(sstate, layer);
++
++    // Commit C_{m-1} K/V into disjoint slots [past_commit .. past_commit + 7] for subsequent passes (read only in Pass m+1).
++    if (c == 0 && save_commit != 0 && j < 8) {
++        const long long rb = (long long)s * 16 + j;
++        const __nv_bfloat16* ksrc = kb + rb * KVW + kh * HD + lane * 4;
++        const __nv_bfloat16* vsrc = vb + rb * KVW + kh * HD + lane * 4;
++        __nv_bfloat16* kdst = sK + (long long)(past_commit + j) * KVW + kh * HD + lane * 4;
++        __nv_bfloat16* vdst = sV + (long long)(past_commit + j) * KVW + kh * HD + lane * 4;
++        *reinterpret_cast<uint2*>(kdst) = *reinterpret_cast<const uint2*>(ksrc);
++        *reinterpret_cast<uint2*>(vdst) = *reinterpret_cast<const uint2*>(vsrc);
++    }
++
++    const long long start = starts[s], from = froms[s];
++    const long long p0 = start + past_commit;
++    const long long p_j = p0 + j;
++    long long lo0 = p0 - (WIN - 1);
++    if (lo0 < from) lo0 = from;
++    if (lo0 < 0) lo0 = 0;
++    long long lo_j = p_j - (WIN - 1);
++    if (lo_j < from) lo_j = from;
++    if (lo_j < 0) lo_j = 0;
++
++    const long long n_ctx = start > lo0 ? start - lo0 : 0;
++    const long long T = n_ctx + past_commit + 16, L = (T + CH - 1) / CH;
++    const long long n0 = (long long)c * L, n1 = n0 + L < T ? n0 + L : T;
++
++    float qv[4][4], m[4], l[4], acc[4][4];
++    for (int h = 0; h < 4; ++h) {
++        const __nv_bfloat16* qh = q + (long long)r * QH * HD + (kh * 4 + h) * HD + lane * 4;
++        for (int i = 0; i < 4; ++i) qv[h][i] = bf(qh[i]) * scale;
++        m[h] = -INFINITY;
++        l[h] = 0.f;
++        for (int i = 0; i < 4; ++i) acc[h][i] = 0.f;
++    }
++
++    const __nv_bfloat16* K = ringK(rings[s], layer);
++    const __nv_bfloat16* V = ringV(rings[s], layer);
++    const int load_row = tid >> 4;        // 0..15 for tid < 256
++    const int load_col = (tid & 15) * 8;  // 0, 8, ..., 120
++    for (long long base = n0; base < n1; base += TK) {
++        if (tid < 256) {
++            const long long n = base + load_row;
++            if (n < n1) {
++                const __nv_bfloat16 *kr, *vr;
++                if (n < n_ctx) {
++                    const int slot = (int)((lo0 + n) % WIN);
++                    kr = K + (long long)slot * KVW + kh * HD + load_col;
++                    vr = V + (long long)slot * KVW + kh * HD + load_col;
++                } else if (n < n_ctx + past_commit) {
++                    const long long pc_idx = n - n_ctx;
++                    kr = sK + pc_idx * KVW + kh * HD + load_col;
++                    vr = sV + pc_idx * KVW + kh * HD + load_col;
++                } else {
++                    const long long rb = (long long)s * 16 + (n - n_ctx - past_commit);
++                    kr = kb + rb * KVW + kh * HD + load_col;
++                    vr = vb + rb * KVW + kh * HD + load_col;
++                }
++                *reinterpret_cast<uint4*>(&sm_k[load_row][load_col]) = *reinterpret_cast<const uint4*>(kr);
++                *reinterpret_cast<uint4*>(&sm_v[load_row][load_col]) = *reinterpret_cast<const uint4*>(vr);
++            }
++        }
++        __syncthreads();
++        const int lim = (int)(n1 - base < TK ? n1 - base : TK);
++        for (int tk = 0; tk < lim; ++tk) {
++            const long long nn = base + tk;
++            if (nn < n_ctx && (lo0 + nn) < lo_j) continue;
++            if (nn >= n_ctx && nn < n_ctx + past_commit && (p_j - (start + (nn - n_ctx))) >= WIN) continue;
++            if (j < 8 && nn >= n_ctx + past_commit + 8) continue;  // C_{m-1} strictly masks out D_m
++            float kf[4], vf[4];
++            for (int i = 0; i < 4; ++i) {
++                kf[i] = bf(sm_k[tk][lane * 4 + i]);
++                vf[i] = bf(sm_v[tk][lane * 4 + i]);
++            }
++            for (int h = 0; h < 4; ++h) {
++                float d = qv[h][0] * kf[0] + qv[h][1] * kf[1] + qv[h][2] * kf[2] + qv[h][3] * kf[3];
++                for (int off = 16; off > 0; off >>= 1) d += __shfl_xor_sync(0xffffffffu, d, off);
++                const float mn = fmaxf(m[h], d);
++                const float corr = __expf(m[h] - mn), pe = __expf(d - mn);
++                l[h] = l[h] * corr + pe;
++                for (int i = 0; i < 4; ++i) acc[h][i] = acc[h][i] * corr + pe * vf[i];
++                m[h] = mn;
++            }
++        }
++        __syncthreads();
++    }
++    for (int h = 0; h < 4; ++h) {
++        const long long at = ((long long)r * QH + kh * 4 + h) * CH + c;
++        float* pa = pacc + at * HD + lane * 4;
++        for (int i = 0; i < 4; ++i) pa[i] = acc[h][i];
++        if (lane == 0) {
++            pm[at] = m[h];
++            pl[at] = l[h];
++        }
++    }
++}
++
++// RMSNorm extracting rows [s * src_stride + src_off + j] into contiguous [s * dst_rows + j] (e.g. D_m rows 8..15 only).
++// grid (S * dst_rows), 256 threads.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2d_norm_slice(
++    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
++    __nv_bfloat16* __restrict__ out, int C, float eps, int src_stride, int src_off, int dst_rows) {
++    __shared__ float sh[32];
++    const int out_r = blockIdx.x;
++    const int s = out_r / dst_rows, j = out_r % dst_rows;
++    const long long in_r = (long long)s * src_stride + src_off + j;
++    const __nv_bfloat16* xr = x + in_r * C;
++    float ssum = 0.f;
++    for (int c = threadIdx.x; c < C; c += blockDim.x) ssum += bf(xr[c]) * bf(xr[c]);
++    const float rinv = rsqrtf(blockSum256(ssum, sh) / C + eps);
++    for (int c = threadIdx.x; c < C; c += blockDim.x)
++        out[(long long)out_r * C + c] = tobf(bf(tobf(bf(xr[c]) * rinv)) * bf(w[c]));
++}
++
++// Semi-AR candidate_selector walk across Pass 0 (7 drafts: d_idx 0..6), Pass 1 (8 drafts: 7..14), Pass 2 (8 drafts: 15..22),
++// writing into a fixed-stride `walk_stride` (24) walk buffer per stream:
++//   walk[0..walk_stride): anchor + drafts, chances at walk + walk_stride, BV laws at walk + 2 * walk_stride.
++// grid (S), 256 threads.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2d_select_semiar(
++    const int* __restrict__ ids, const int* __restrict__ cand, const float* __restrict__ g,
++    const __nv_bfloat16* __restrict__ pred, const __nv_bfloat16* __restrict__ succ,
++    const uint64_t* __restrict__ walks, float cap, const DraftKey* __restrict__ keys,
++    int walk_stride, int pass_idx) {
++    __shared__ float pg[RANK];
++    __shared__ float sc[TOP];
++    __shared__ int prev_s;
++    const int s = blockIdx.x, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
++    int* walk = reinterpret_cast<int*>(walks[s]);
++    float* chances = reinterpret_cast<float*>(walk + walk_stride);
++    const int t_start = (pass_idx == 0) ? 1 : 0;
++    const int base_d = (pass_idx == 0) ? 0 : (pass_idx * 8 - 1);
++    if (tid == 0) {
++        if (pass_idx == 0) {
++            prev_s = ids[s * 8];
++            walk[0] = prev_s;
++            chances[0] = 0.0f;
++        } else {
++            prev_s = walk[base_d];
++        }
++    }
++    __syncthreads();
++    for (int t = t_start; t < 8; ++t) {
++        const int r = s * 8 + t;
++        const int d_idx = base_d + (t - t_start);
++        if (invalidRow(cand, r, walk, chances, 1 + d_idx)) continue;
++        const int prev = prev_s;
++        pg[tid] = bf(pred[(long long)prev * RANK + tid]) * g[(long long)r * RANK + tid];
++        __syncthreads();
++        for (int k = 0; k < 2; ++k) {
++            const int c = w * 2 + k;
++            const int id = cand[r * 2 * TOP + c];
++            const __nv_bfloat16* S_row = succ + (long long)id * RANK;
++            float d = 0.f;
++            for (int i = lane; i < RANK; i += 32) d += pg[i] * bf(S_row[i]);
++            for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
++            if (lane == 0) sc[c] = __int_as_float(cand[r * 2 * TOP + TOP + c]) + d;
++        }
++        __syncthreads();
++        if (invalidScores(sc, walk, chances, 1 + d_idx)) continue;
++        if (tid == 0) {
++            const DraftKey k = keys != nullptr ? keys[s] : DraftKey{0, 0.0f, 0, 0, 0};
++            int best = 0;
++            float hi = -INFINITY;
++            if (k.inv_t > 0.0f) {
++                // About the maximum capped score first, as in tf_ink2d_select: the pick is a draw from the law below.
++                for (int c = 0; c < TOP; ++c) hi = fmaxf(hi, cap * tanhf(sc[c] / cap));
++                float bestv = -INFINITY;
++                for (int c = 0; c < TOP; ++c) {
++                    const unsigned id = static_cast<unsigned>(cand[r * 2 * TOP + c]);
++                    const float v = (cap * tanhf(sc[c] / cap) - hi) * k.inv_t -
++                                    logf(-logf(race_u(k.seed, k.pos + static_cast<unsigned>(d_idx), id)));
++                    if (v > bestv) {
++                        bestv = v;
++                        best = c;
++                    }
++                }
++            } else {
++                for (int c = 1; c < TOP; ++c)
++                    if (sc[c] > sc[best]) best = c;
++            }
++            const int id = cand[r * 2 * TOP + best];
++            if (k.bv != 0u && k.inv_t > 0.0f) {
++                float hh = -INFINITY;
++                for (int c = 0; c < TOP; ++c)
++                    hh = fmaxf(hh, cap * tanhf(__int_as_float(cand[r * 2 * TOP + TOP + c]) / cap));
++                float z1 = 0.f, zt = 0.f;
++                for (int c = 0; c < TOP; ++c) {
++                    const float a = cap * tanhf(sc[c] / cap);
++                    z1 += expf(cap * tanhf(__int_as_float(cand[r * 2 * TOP + TOP + c]) / cap) - hh);
++                    zt += expf((a - hi) * k.inv_t);
++                }
++                int* law_ids = walk + 2 * walk_stride + d_idx * 2 * TOP;
++                float* law_q = reinterpret_cast<float*>(law_ids + TOP);
++                for (int c = 0; c < TOP; ++c) {
++                    law_ids[c] = cand[r * 2 * TOP + c];
++                    law_q[c] = expf((cap * tanhf(sc[c] / cap) - hi) * k.inv_t) / zt;
++                }
++                if (k.bv == 1u) {
++                    chances[1 + d_idx] = 1.0f / z1;
++                } else {
++                    const float top_sc = cap * tanhf(sc[best] / cap);
++                    float z = 0.f;
++                    for (int c = 0; c < TOP; ++c) z += expf(cap * tanhf(sc[c] / cap) - top_sc);
++                    chances[1 + d_idx] = 1.0f / z;
++                }
++            } else {
++                const float top_sc = cap * tanhf(sc[best] / cap);
++                float z = 0.f;
++                for (int c = 0; c < TOP; ++c) z += expf(cap * tanhf(sc[c] / cap) - top_sc);
++                chances[1 + d_idx] = 1.0f / z;
++            }
++            walk[1 + d_idx] = id;
++            prev_s = id;
++        }
++        __syncthreads();
++    }
++}
+diff --git a/zig/src/families/inkling2/host_test.zig b/zig/src/families/inkling2/host_test.zig
+index a7de0022d..f55bc4f1e 100644
+--- a/zig/src/families/inkling2/host_test.zig
++++ b/zig/src/families/inkling2/host_test.zig
+@@ -5,6 +5,10 @@ test {
+     _ = @import("names.zig");
+     _ = @import("names_test.zig");
+     _ = @import("mini_host_test.zig");
++    _ = @import("mini_bv.zig");
++    _ = @import("mini_dflash_b16.zig");
++    _ = @import("mini_dflash_semiar.zig");
++    _ = @import("mini_suffix.zig");
+     _ = @import("plan.zig");
+     _ = @import("prompt.zig");
+     _ = @import("template_test.zig");
+diff --git a/zig/src/families/inkling2/inkling2.zig b/zig/src/families/inkling2/inkling2.zig
+index 0fe556be5..5c8c87d1b 100644
+--- a/zig/src/families/inkling2/inkling2.zig
++++ b/zig/src/families/inkling2/inkling2.zig
+@@ -17,6 +17,7 @@ pub const mini_vision = @import("mini_vision.zig");
+ pub const mini_dspark = @import("mini_dspark.zig");
+ pub const mini_dflash = @import("mini_dflash.zig");
+ pub const mini_dflash_b16 = @import("mini_dflash_b16.zig");
++pub const mini_dflash_semiar = @import("mini_dflash_semiar.zig");
+ /// Per-stream Suffix Automaton context-copy & splice hybrid drafter (TF_INKLING2_SUFFIX_DRAFT).
+ pub const mini_suffix = @import("mini_suffix.zig");
+ /// Block verification of DFlash2's sampled drafts (TF_INKLING2_DFLASH2_BV).
+@@ -41,6 +42,7 @@ test {
+     _ = mini_dspark;
+     _ = mini_dflash;
+     _ = mini_dflash_b16;
++    _ = mini_dflash_semiar;
+     _ = mini_suffix;
+     _ = mini_bv;
+     _ = mini_backend;
+diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkling2/mini_backend.zig
+index 28e86cbcd..393edad5a 100644
+--- a/zig/src/families/inkling2/mini_backend.zig
++++ b/zig/src/families/inkling2/mini_backend.zig
+@@ -22,12 +22,14 @@ pub const prompt_rows = mm.prompt_rows;
+ pub const round_rows = mm.round_rows;
+ /// Drawn tokens a handle names (a ring; read before the round loop could wrap it).
+ const ring = 1024;
+-/// The widest window a stream verifies: up to 32 rows (1 pending + up to 31 copy-only suffix drafts, or 16 rows for b16 DFlash2).
++/// The widest window a stream verifies: up to 32 rows (1 pending + up to 31 copy-only suffix drafts, 24 for Semi-AR 3x8, or 16 for b16 DFlash2).
+ pub const verify_rows = mm.window_rows;
+ 
+-/// Active per-stream verify row cap: 16 when wide suffix copy is disabled (`TF_INKLING2_SUFFIX_DRAFT=0` or `MAX_DRAFT<=15`), 32 when enabled.
++/// Active per-stream verify row cap announced at model open: 32 when wide suffix copy is requested,
++/// else 24 (supports Semi-AR 3x8 even when `TF_INKLING2_SUFFIX_DRAFT=0`; `held_stride` narrows to 16
++/// in `prepareFeatures` if a standard b8/b16 drafter attaches with wide suffix off, keeping 0 extra VRAM).
+ pub fn activeVerifyRows() usize {
+-    return if (suffix_mod.wideRequested()) verify_rows else mm.base_window_rows;
++    return if (suffix_mod.wideRequested()) verify_rows else dflash.semiar_max_block;
+ }
+ /// The taps a drafter may name: DSpark's, in its order.
+ pub const taps_wanted = [_]u32{ 5, 23, 41, 48 };
+@@ -525,6 +527,8 @@ pub const Mini = struct {
+         for (0..g) |i| {
+             const row = laws.rows[i * 2 * bv.top ..][0 .. 2 * bv.top];
+             bv.normalize(@ptrCast(row[bv.top..]), &qp[i]);
++            // a draft law with no usable mass would verify as an empty one: the keyed race's tokens stay
++            if (!bv.usable(row[0..bv.top], &qp[i], x.vocab())) return;
+             q[i] = .{ .ids = row[0..bv.top], .probs = &qp[i] };
+         }
+         // the ids rows live in `words`; Law slices above point into it, so the walk runs before it goes out of scope
+@@ -573,6 +577,9 @@ pub const Mini = struct {
+     /// Attach the DFlash2 drafter whose sampled drafts block verification reads (and its laws' buffer).
+     pub fn attachDFlash(x: *Mini, d: *dflash.Drafter) !void {
+         if (x.law == null) x.law = try cuda.DeviceBuffer.alloc(x.d, round_rows * bv.law_words * 4);
++        if (x.held == null) {
++            x.held_stride = heldStrideFor(d.depthCap(), copyDrafts(), d.suffix_cfg.wideEnabled());
++        }
+         d.suffix_cfg.max_draft = @min(d.suffix_cfg.max_draft, @as(u32, @intCast(x.held_stride - 1)));
+         x.dflash = d;
+     }
+@@ -960,12 +967,25 @@ pub const Mini = struct {
+         if (!std.mem.eql(u32, taps, &taps_wanted)) return error.UnsupportedInkling2Taps;
+     }
+ 
++    /// Per-slot held-taps stride: 16 for standard DFlash2 (b8/b16) and DSpark with wide suffix off (zero extra VRAM),
++    /// 24 for Semi-AR 3x8 with wide suffix off, or 32 when wide suffix copy (`cw=31`) or copy drafts are enabled.
++    pub fn heldStrideFor(drafter_depth_cap: ?u32, copy_drafts: bool, suffix_wide: bool) usize {
++        if (copy_drafts or suffix_wide) return verify_rows;
++        const want: usize = if (drafter_depth_cap) |d| @as(usize, d) + 1 else mm.base_window_rows;
++        return std.math.clamp(want, mm.base_window_rows, verify_rows);
++    }
++
+     /// From now on every forward taps its rows (before any stream opens: captured graphs are dropped).
+     fn prepareFeatures(ptr: *anyopaque, taps: []const u32) anyerror!void {
+         const x = self(ptr);
+         try validTaps(taps);
+         if (x.lanes.count() != 0) return error.TapsAfterStreams;
+-        if (x.held == null) x.held = try cuda.DeviceBuffer.alloc(x.d, x.m.slots * x.held_stride * x.m.tapRowBytes());
++        if (x.held == null) {
++            const d_cap: ?u32 = if (x.dflash) |d| d.depthCap() else null;
++            const suf_wide: bool = if (x.dflash) |d| d.suffix_cfg.wideEnabled() else false;
++            x.held_stride = heldStrideFor(d_cap, copyDrafts(), suf_wide);
++            x.held = try cuda.DeviceBuffer.alloc(x.d, x.m.slots * x.held_stride * x.m.tapRowBytes());
++        }
+         x.m.dropGraphs();
+         x.m.taps_on = true;
+     }
+@@ -1029,6 +1049,16 @@ pub const Mini = struct {
+     }
+ };
+ 
++test "heldStrideFor sizes held taps for b16, Semi-AR 3x8, and wide suffix copy" {
++    try std.testing.expectEqual(@as(usize, 16), Mini.heldStrideFor(null, false, false));
++    try std.testing.expectEqual(@as(usize, 16), Mini.heldStrideFor(7, false, false));
++    try std.testing.expectEqual(@as(usize, 16), Mini.heldStrideFor(15, false, false));
++    try std.testing.expectEqual(@as(usize, 24), Mini.heldStrideFor(23, false, false));
++    try std.testing.expectEqual(@as(usize, 32), Mini.heldStrideFor(15, false, true));
++    try std.testing.expectEqual(@as(usize, 32), Mini.heldStrideFor(23, false, true));
++    try std.testing.expectEqual(@as(usize, 32), Mini.heldStrideFor(7, true, false));
++}
++
+ test "a slot holds the window in whole 1,024s; a reply past it does not fit" {
+     try std.testing.expectEqual(@as(usize, 33792), try capacityFor(32768, 16));
+     try std.testing.expectEqual(@as(usize, 1024), try capacityFor(1000, 16));
+diff --git a/zig/src/families/inkling2/mini_bv.zig b/zig/src/families/inkling2/mini_bv.zig
+index f3f1fb9ea..b23df98bc 100644
+--- a/zig/src/families/inkling2/mini_bv.zig
++++ b/zig/src/families/inkling2/mini_bv.zig
+@@ -29,8 +29,8 @@ pub const top = 16;
+ pub const law_k = 64;
+ /// u32 words a row of tf_law_rows' output takes: the kept count, the row max's bits, the ids, the scaled logits.
+ pub const law_words = 2 + 2 * law_k;
+-/// The most drafts a round verifies (up to adaptive b16 DFlash2's 15 drafts).
+-pub const max_drafts = 15;
++/// The most drafts a round verifies (up to Semi-AR 3x8 DFlash2's 23 drafts).
++pub const max_drafts = 23;
+ 
+ /// TF_INKLING2_DFLASH2_BV=0: sampled DFlash2 drafts verify by the keyed race (each row's token is the "draft": false
+ /// draw at its position, the drafts drawn under the same keys). On (the default): block verification for rules whose
+@@ -169,6 +169,20 @@ pub fn normalize(values: []const f32, out: []f64) void {
+     }
+ }
+ 
++/// Whether a draft row's exported law can verify, as `Law` asks: distinct ids inside the vocabulary, nonnegative
++/// finite probabilities and some mass. A row without that (a walk whose scores the selector could not price exports
++/// NaN, which normalizes to nothing) keeps the keyed race's tokens instead.
++pub fn usable(ids: []const u32, probs: []const f64, vocab: usize) bool {
++    var z: f64 = 0;
++    for (ids, probs) |id, p| {
++        if (id >= vocab or !(p >= 0) or !std.math.isFinite(p)) return false;
++        z += p;
++    }
++    if (z == 0) return false;
++    for (ids, 0..) |id, k| for (ids[0..k]) |seen| if (seen == id) return false;
++    return true;
++}
++
+ pub fn mix(v: u64) u64 {
+     var x = v;
+     x ^= x >> 30;
+@@ -1080,28 +1094,49 @@ test "full-vocabulary rows: tf_law_full_rows_at's words decode to the compressed
+     try testing.expect(fallbackSeed(1, 2, 0) != fallbackSeed(1, 2, 1) and fallbackSeed(1, 2, 0) != fallbackSeed(1, 3, 0));
+ }
+ 
+-test "block verification: supports full adaptive b16 width (g = 15 drafts)" {
+-    const g = max_drafts;
+-    try testing.expectEqual(@as(usize, 15), g);
+-    const ids = [_]u32{ 10, 20, 30, 40 };
+-    const p_probs = [_]f64{ 0.70, 0.15, 0.10, 0.05 };
+-    const q_probs = [_]f64{ 0.65, 0.20, 0.10, 0.05 };
+-    var p: [g + 1]Law = undefined;
+-    var q: [g]Law = undefined;
+-    var drafts: [g]u32 = undefined;
+-    for (0..g + 1) |i| p[i] = .{ .ids = &ids, .probs = &p_probs };
+-    for (0..g) |i| {
+-        q[i] = .{ .ids = &ids, .probs = &q_probs };
+-        drafts[i] = 10;
++test "a draft law verifies only with distinct in-range ids and some mass: NaN normalizes to nothing" {
++    const ids = [_]u32{ 7, 9, 11 };
++    var out: [3]f64 = undefined;
++    var row: [3]f32 = .{ 0.5, 0.25, 0.25 };
++    normalize(&row, &out);
++    try testing.expect(usable(&ids, &out, 100));
++    // a poisoned correction: every exported probability is NaN
++    row = .{ std.math.nan(f32), std.math.nan(f32), std.math.nan(f32) };
++    normalize(&row, &out);
++    try testing.expectEqual([3]f64{ 0, 0, 0 }, out);
++    try testing.expect(!usable(&ids, &out, 100));
++    // a repeated id, an id the head cannot emit, and a negative or infinite probability
++    row = .{ 0.5, 0.25, 0.25 };
++    normalize(&row, &out);
++    try testing.expect(!usable(&[_]u32{ 7, 7, 11 }, &out, 100));
++    try testing.expect(!usable(&[_]u32{ 7, 100, 11 }, &out, 100));
++    try testing.expect(!usable(&ids, &[_]f64{ -0.5, 0.75, 0.75 }, 100));
++    try testing.expect(!usable(&ids, &[_]f64{ std.math.inf(f64), 0, 0 }, 100));
++}
++
++test "block verification: supports adaptive b16 (g = 15) and Semi-AR 3x8 (g = 23) widths" {
++    try testing.expectEqual(@as(usize, 23), max_drafts);
++    inline for (.{ @as(usize, 15), @as(usize, 23) }) |g| {
++        const ids = [_]u32{ 10, 20, 30, 40 };
++        const p_probs = [_]f64{ 0.70, 0.15, 0.10, 0.05 };
++        const q_probs = [_]f64{ 0.65, 0.20, 0.10, 0.05 };
++        var p: [g + 1]Law = undefined;
++        var q: [g]Law = undefined;
++        var drafts: [g]u32 = undefined;
++        for (0..g + 1) |i| p[i] = .{ .ids = &ids, .probs = &p_probs };
++        for (0..g) |i| {
++            q[i] = .{ .ids = &ids, .probs = &q_probs };
++            drafts[i] = 10;
++        }
++        var picks: [g + 1]u32 = undefined;
++        var scratch: [law_k]f64 = undefined;
++        var emitted: [g + 1]u32 = undefined;
++        var r: Keyed = .{ .seed = 0x1234_5678_9abc_def0, .nonce = 42 };
++        const tau = verify(Keyed, &r, &p, &q, &drafts, &picks, &scratch);
++        try testing.expect(tau <= g);
++        const n_emitted = committed(&drafts, &picks, &emitted);
++        try testing.expect(n_emitted >= 1 and n_emitted <= g + 1);
++        const e = expected(&p, &q, &drafts);
++        try testing.expect(e.block >= e.chain and e.block <= @as(f64, g));
+     }
+-    var picks: [g + 1]u32 = undefined;
+-    var scratch: [law_k]f64 = undefined;
+-    var emitted: [g + 1]u32 = undefined;
+-    var r: Keyed = .{ .seed = 0x1234_5678_9abc_def0, .nonce = 42 };
+-    const tau = verify(Keyed, &r, &p, &q, &drafts, &picks, &scratch);
+-    try testing.expect(tau <= g);
+-    const n_emitted = committed(&drafts, &picks, &emitted);
+-    try testing.expect(n_emitted >= 1 and n_emitted <= g + 1);
+-    const e = expected(&p, &q, &drafts);
+-    try testing.expect(e.block >= e.chain and e.block <= @as(f64, g));
+ }
+diff --git a/zig/src/families/inkling2/mini_dflash.zig b/zig/src/families/inkling2/mini_dflash.zig
+index d3abda533..4f80cc3bd 100644
+--- a/zig/src/families/inkling2/mini_dflash.zig
++++ b/zig/src/families/inkling2/mini_dflash.zig
+@@ -15,10 +15,13 @@ const ops = @import("ops.zig");
+ const hotvocab = @import("mini_hotvocab.zig");
+ const bv = @import("mini_bv.zig");
+ const b16 = @import("mini_dflash_b16.zig");
++const semiar = @import("mini_dflash_semiar.zig");
++const ring_live = @import("mini_dflash_ring.zig");
+ const suffix_mod = @import("mini_suffix.zig");
+ 
+ const dr = lanes.drafter;
+ const Stream = lanes.Stream;
++const Held = lanes.stream.Held;
+ const Lane = cuda.qmmf.Weight;
+ const DeviceBuffer = cuda.DeviceBuffer;
+ 
+@@ -38,11 +41,14 @@ const group = 16;
+ const dyn_width = 2 * 2 * (H / group); // the conv projections' [input/output][tap][group]
+ pub const rank = 256;
+ const top = 16;
+-/// A proposal block's rows: default 8 (7 drafts), adaptive up to 16 (15 drafts) on low stream counts.
++/// A proposal block's rows: default 8 (7 drafts), adaptive up to 16 (15 drafts) on low stream counts,
++/// or Semi-AR Block-Causal up to 24 (23 drafts = 3x8) on Semi-AR checkpoints.
+ pub const block = 8;
+ pub const max_block = 16;
++pub const semiar_max_block = semiar.max_total_block;
+ pub const depth = block - 1;
+ pub const max_depth = max_block - 1;
++pub const semiar_max_depth = semiar.max_total_depth;
+ /// Every layer's sliding window, and a ring's slots.
+ pub const window = 2048;
+ pub const mask_token: u32 = 200056;
+@@ -64,11 +70,16 @@ pub const ring_bytes: usize = layers_n * 2 * window * kv_width * 2;
+ fn walkWords(cur_block: usize) usize {
+     return 2 * cur_block + (cur_block - 1) * 2 * top;
+ }
+-const max_walk_words = 2 * max_block + max_depth * 2 * top;
++const max_walk_words = 2 * semiar_max_block + semiar_max_depth * 2 * top;
+ 
+-/// Device bytes a stream holds: its ring and its walk.
++/// Device bytes a standard DFlash2 stream holds: its ring and its walk.
+ pub fn laneBytes() usize {
+-    return ring_bytes + max_walk_words * 4;
++    return ring_bytes + walkWords(max_block) * 4;
++}
++
++/// Device bytes a Semi-AR stream holds: its ring, 24-row walk, and < 0.50 MB per-lane commit KV + conv carry state.
++pub fn laneBytesSemiar() usize {
++    return ring_bytes + max_walk_words * 4 + semiar.state_bytes;
+ }
+ 
+ fn envOn(name: [*:0]const u8) bool {
+@@ -165,6 +176,15 @@ const hold_costs_v2_b16 = [_]HoldCost{
+     .{ .streams = 5, .depth = 1, .ms = 4.0 }, .{ .streams = 5, .depth = 7, .ms = 4.0 }, .{ .streams = 8, .depth = 1, .ms = 4.1 },
+     .{ .streams = 8, .depth = 7, .ms = 4.1 },
+ };
++/// Semi-AR Block-Causal hold pass costs (1x8/2x8/3x8 adaptive): depth 1..7 matches Pass 0 (hold_costs_v2),
++/// depth 15/23 reflect marginal adaptive Pass 1/2 cost at c <= 4, and c = 5..8 steps down cleanly to 1x8.
++const hold_costs_v2_semiar = [_]HoldCost{
++    .{ .streams = 1, .depth = 1, .ms = 2.7 }, .{ .streams = 1, .depth = 7, .ms = 2.7 }, .{ .streams = 1, .depth = 15, .ms = 3.9 }, .{ .streams = 1, .depth = 23, .ms = 5.0 },
++    .{ .streams = 2, .depth = 1, .ms = 2.9 }, .{ .streams = 2, .depth = 7, .ms = 2.9 }, .{ .streams = 2, .depth = 15, .ms = 4.3 }, .{ .streams = 2, .depth = 23, .ms = 5.5 },
++    .{ .streams = 3, .depth = 1, .ms = 3.3 }, .{ .streams = 3, .depth = 7, .ms = 3.3 }, .{ .streams = 3, .depth = 15, .ms = 4.8 }, .{ .streams = 3, .depth = 23, .ms = 6.2 },
++    .{ .streams = 4, .depth = 1, .ms = 3.3 }, .{ .streams = 4, .depth = 7, .ms = 3.3 }, .{ .streams = 4, .depth = 15, .ms = 5.0 }, .{ .streams = 4, .depth = 23, .ms = 6.5 },
++    .{ .streams = 5, .depth = 1, .ms = 4.0 }, .{ .streams = 5, .depth = 7, .ms = 4.0 }, .{ .streams = 8, .depth = 1, .ms = 4.1 },  .{ .streams = 8, .depth = 7, .ms = 4.1 },
++};
+ fn pricingV2On() bool {
+     return envOn("TF_INKLING2_DFLASH2_PRICING_V2");
+ }
+@@ -232,6 +252,11 @@ const Kernels = struct {
+     top16_part_radix: cuda.Function,
+     top16_merge: cuda.Function,
+     select: cuda.Function,
++    tok_inject: cuda.Function,
++    conv_carry: cuda.Function,
++    attn_part_semiar: cuda.Function,
++    norm_slice: cuda.Function,
++    select_semiar: cuda.Function,
+     amax: cuda.Function,
+     fp8_lane: cuda.Function,
+ 
+@@ -244,7 +269,7 @@ const Kernels = struct {
+         var k: Kernels = undefined;
+         k.mod = mod;
+         k.mtp = mtp;
+-        inline for (.{ "norm", "conv", "swiglu", "block_qkv", "ctx_kv", "ctx_kv_batch", "attn_part", "attn_part_sh", "attn_merge", "top16_part", "top16_part_radix", "top16_merge", "select" }) |name| {
++        inline for (.{ "norm", "conv", "swiglu", "block_qkv", "ctx_kv", "ctx_kv_batch", "attn_part", "attn_part_sh", "attn_merge", "top16_part", "top16_part_radix", "top16_merge", "select", "tok_inject", "conv_carry", "attn_part_semiar", "norm_slice", "select_semiar" }) |name| {
+             @field(k, name) = try mod.function("tf_ink2d_" ++ name);
+         }
+         k.amax = try mtp.function("tf_ink2m_amax");
+@@ -253,10 +278,11 @@ const Kernels = struct {
+     }
+ };
+ 
+-/// One stream's draft state: its ring and its walk (int32 [block]: the pending token, then the drafts).
++/// One stream's draft state: its ring, its walk, and (for Semi-AR only) its per-lane commit KV + conv carry state.
+ const Slot = struct {
+     ring: u64,
+     walk: u64,
++    semi_state: u64 = 0,
+     used: bool = false,
+ };
+ 
+@@ -351,7 +377,20 @@ pub const Drafter = struct {
+     cat_pos: u64 = 0, // i64 [max_rows]
+     cat_ring: u64 = 0, // u64 [max_rows]
+     part: u64 = 0,
++    // Semi-AR Block-Causal DFlash2 weights & scratch (allocated ONLY when `semiar == true`)
++    semiar: bool = false,
++    semiar_policy: semiar.Policy = .{},
++    tok_proj: ?Lane = null, // tok_injector.tok_proj.weight [H, H] (FP8 when layers8On(), BF16 fallback)
++    tok_gate: u64 = 0, // tok_injector.tok_gate bf16 [H]
++    mask_gate: u64 = 0, // tok_injector.mask_gate bf16 [H]
++    mask_emb: u64 = 0, // precomputed emb(mask_token) bf16 [H]
++    semi_emb: u64 = 0, // bf16 [max_commit_streams * 8, H]
++    semi_proj: u64 = 0, // bf16 [max_commit_streams * 8, H]
++    semi_states: u64 = 0, // u64 [max_batch] per-stream Semi-AR state pointers
++    semi_cids: u64 = 0, // i32 [max_commit_streams * 8] commit token ids
+     hold_graphs: [max_batch + 1][2][2]?cuda.graph.Exec = @splat(@splat(@splat(null))), // [S][keyed][is_b16]
++    semiar_pass0_graphs: [max_batch + 1][2]?cuda.graph.Exec = @splat(@splat(null)), // [S][keyed]
++    semiar_next_graphs: [max_batch + 1][2][2]?cuda.graph.Exec = @splat(@splat(@splat(null))), // [S_act][keyed][pass_idx - 1]
+     synced: bool = false,
+     buffers: std.ArrayList(DeviceBuffer) = .empty,
+     weight_bytes: usize = 0,
+@@ -378,9 +417,14 @@ pub const Drafter = struct {
+     suffix_rounds_total: u64 = 0,
+ 
+     pub fn depthCap(x: *const Drafter) u32 {
++        if (x.semiar) return x.semiar_policy.depthCap();
+         return @intCast(x.block_cap - 1);
+     }
+ 
++    pub fn streamBytes(x: *const Drafter) usize {
++        return if (x.semiar) laneBytesSemiar() else laneBytes();
++    }
++
+     fn alloc(x: *Drafter, bytes: usize) !u64 {
+         var b = try DeviceBuffer.alloc(x.d, @max(bytes, 256));
+         errdefer b.free();
+@@ -419,13 +463,35 @@ pub const Drafter = struct {
+     }
+ 
+     pub fn init(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.Stream, target: *const wts.Weights, tk: *const mm.Kernels, context: usize, dir: []const u8) !*Drafter {
+-        const ckpt_block = try admit(gpa, io, dir);
++        const info = try admit(gpa, io, dir);
+         const env_block: ?[]const u8 = if (std.c.getenv("TF_INKLING2_DRAFT_BLOCK")) |v| std.mem.span(v) else null;
+         const env_max_s: ?[]const u8 = if (std.c.getenv("TF_INKLING2_DRAFT_BLOCK_MAX_STREAMS")) |v| std.mem.span(v) else null;
+-        var block_cap = try b16.resolveBlockCap(ckpt_block, env_block);
+-        const b16_max_streams = b16.resolveB16MaxStreams(block_cap, max_batch, env_max_s);
+-        if (block_cap == max_block and b16_max_streams == 0) block_cap = block;
+-        const max_rows_alloc = b16.maxScratchRows(block_cap, b16_max_streams, max_batch);
++        var block_cap: usize = block;
++        var b16_max_streams: usize = 0;
++        var semi_pol: semiar.Policy = .{};
++        var max_rows_alloc: usize = max_rows;
++        if (info.semiar) {
++            const env_mb: ?[]const u8 = if (std.c.getenv("TF_INKLING2_SEMIAR_MAX_BLOCKS")) |v| std.mem.span(v) else null;
++            const env_ms: ?[]const u8 = if (std.c.getenv("TF_INKLING2_SEMIAR_MAX_STREAMS")) |v| std.mem.span(v) else null;
++            const env_hc: ?[]const u8 = if (std.c.getenv("TF_INKLING2_SEMIAR_HIGH_C_BLOCKS")) |v| std.mem.span(v) else null;
++            const env_t1: ?[]const u8 = if (std.c.getenv("TF_INKLING2_SEMIAR_TAU1")) |v| std.mem.span(v) else null;
++            const env_t2: ?[]const u8 = if (std.c.getenv("TF_INKLING2_SEMIAR_TAU2")) |v| std.mem.span(v) else null;
++            const mb = try semiar.resolveMaxBlocks(info.train_num_blocks, env_mb);
++            semi_pol = .{
++                .max_blocks = mb,
++                .max_streams = semiar.resolveMaxStreams(mb, max_batch, env_ms),
++                .high_c_blocks = semiar.resolveHighCBlocks(mb, env_hc),
++                .tau1 = semiar.resolveTau(semiar.default_tau1, env_t1),
++                .tau2 = semiar.resolveTau(semiar.default_tau2, env_t2),
++            };
++            block_cap = block;
++            max_rows_alloc = semi_pol.maxScratchRows(max_batch);
++        } else {
++            block_cap = try b16.resolveBlockCap(info.block_size, env_block);
++            b16_max_streams = b16.resolveB16MaxStreams(block_cap, max_batch, env_max_s);
++            if (block_cap == max_block and b16_max_streams == 0) block_cap = block;
++            max_rows_alloc = b16.maxScratchRows(block_cap, b16_max_streams, max_batch);
++        }
+         const c = &target.config;
+         if (c.text.hidden != hidden or c.text.unpadded_vocab <= mask_token) return error.UnsupportedDFlash2Config;
+         const x = try gpa.create(Drafter);
+@@ -440,6 +506,8 @@ pub const Drafter = struct {
+             .context = context,
+             .vocab = c.text.unpadded_vocab,
+             .target_eps = c.text.eps,
++            .semiar = info.semiar,
++            .semiar_policy = semi_pol,
+             .block_cap = block_cap,
+             .b16_max_streams = b16_max_streams,
+             .max_rows_alloc = max_rows_alloc,
+@@ -452,9 +520,12 @@ pub const Drafter = struct {
+             return error.DFlash2MissingFile;
+         };
+         try x.loadWeights(&ck);
+-        if (layers8On()) for (&x.layers) |*l| {
+-            inline for (.{ "qkv", "o", "gu", "down", "a_proj", "m_proj" }) |f| @field(l, f) = try x.fp8Of(@field(l, f));
+-        };
++        if (layers8On()) {
++            for (&x.layers) |*l| {
++                inline for (.{ "qkv", "o", "gu", "down", "a_proj", "m_proj" }) |f| @field(l, f) = try x.fp8Of(@field(l, f));
++            }
++            if (x.tok_proj) |tp| x.tok_proj = try x.fp8OfAllowZero(tp);
++        }
+         if (ingest8On()) {
+             x.fc = try x.fp8Of(x.fc);
+             for (&x.layers) |*l| l.kv = try x.fp8Of(l.kv);
+@@ -478,11 +549,12 @@ pub const Drafter = struct {
+         } else if (fp8HeadOn()) x.head = try x.fp8Of(ue);
+         try x.s.synchronize(); // the repacks have read `tmp` and the decoded head
+         x.ue = if (x.head == null and hb.owned) try x.keep(&hb.buf, ue) else ue;
+-        const b16_on = x.block_cap == max_block and x.b16_max_streams > 0;
++        const b16_on = !x.semiar and x.block_cap == max_block and x.b16_max_streams > 0;
++        const semiar_wide = x.semiar and x.semiar_policy.max_blocks > 1;
+         const env_fl: ?[]const u8 = if (std.c.getenv("TF_INKLING2_FINE_LANDING")) |v| std.mem.span(v) else null;
+         const env_conf: ?[]const u8 = if (std.c.getenv("TF_INKLING2_DRAFT_CONFIDENCE")) |v| std.mem.span(v) else null;
+         x.chances = chancesOn();
+-        x.fine_landing_on = b16.resolveFineLanding(b16_on, env_fl);
++        x.fine_landing_on = b16.resolveFineLanding(b16_on or semiar_wide, env_fl);
+         x.confidence_floor = if (x.chances) b16.resolveConfidenceFloor(env_conf) else null;
+         x.vcap = x.chances and vcapOn();
+         x.chances_shared = chancesSharedOn() or x.vcap or (x.chances and x.confidence_floor != null);
+@@ -492,6 +564,36 @@ pub const Drafter = struct {
+         return x;
+     }
+ 
++    /// Like `fp8Of`, but keeps an exact all-zero BF16 matrix (e.g., Step-0 zero-init `tok_proj`) as BF16 instead of failing.
++    fn fp8OfAllowZero(x: *Drafter, u: Lane) !Lane {
++        const total: usize = @as(usize, u.npad) * u.k;
++        var amax = try DeviceBuffer.alloc(x.d, 256);
++        defer amax.free();
++        try x.d.check(x.d.api.cuMemsetD8Async(amax.ptr, 0, 4, x.s.handle), "cuMemsetD8Async");
++        var a: cuda.Args = .{};
++        a.add(u.codes);
++        a.add(@as(i64, @intCast(total)));
++        a.add(amax.ptr);
++        try go(x.k.amax, x.s, .{ .x = 1024 }, 256, &a);
++        try x.s.synchronize();
++        var bits: u32 = 0;
++        try cuda.memory.download(x.d, amax.ptr, std.mem.asBytes(&bits));
++        const m: f32 = @bitCast(bits);
++        if (!std.math.isFinite(m) or m < 0) return error.DFlash2WeightRange;
++        if (m == 0.0) return u;
++        const scale = m / 448.0;
++        const codes = try x.alloc(total);
++        x.weight_bytes += total;
++        var b: cuda.Args = .{};
++        b.add(u.codes);
++        b.add(codes);
++        b.add(@as(i32, @intCast(u.k)));
++        b.add(@as(f32, 1.0 / scale));
++        b.add(@as(i64, @intCast(total)));
++        try go(x.k.fp8_lane, x.s, .{ .x = @intCast((total + 255) / 256) }, 256, &b);
++        return cuda.modelopt.fp8Weight(codes, scale, u.n, u.k);
++    }
++
+     /// A bf16 lane weight as a per-tensor FP8 lane weight (e4m3 at amax / 448), repacked on the GPU.
+     fn fp8Of(x: *Drafter, u: Lane) !Lane {
+         const total: usize = @as(usize, u.npad) * u.k;
+@@ -720,6 +822,11 @@ pub const Drafter = struct {
+         x.pred = try x.upload(pred.bytes[0 .. x.vocab * rank * 2]);
+         const succ = try get(ck, "candidate_selector.successor_codebook", &.{ book_rows, rank });
+         x.succ = try x.upload(succ.bytes[0 .. x.vocab * rank * 2]);
++        if (x.semiar) {
++            x.tok_proj = try x.pack(&.{try get(ck, "tok_injector.tok_proj.weight", &.{ H, H })});
++            x.tok_gate = try x.upload((try get(ck, "tok_injector.tok_gate", &.{H})).bytes);
++            x.mask_gate = try x.upload((try get(ck, "tok_injector.mask_gate", &.{H})).bytes);
++        }
+         ck.release();
+     }
+ 
+@@ -762,16 +869,33 @@ pub const Drafter = struct {
+         x.cat = try x.alloc(M * row_bytes);
+         x.cat_pos = try x.alloc(M * 8);
+         x.cat_ring = try x.alloc(M * 8);
++        const semi_s_max = if (x.semiar) x.semiar_policy.maxCommitStreams(max_batch) else 0;
++        if (x.semiar) {
++            x.mask_emb = try x.alloc(H * 2);
++            x.semi_states = try x.alloc(max_batch * 8);
++            const c_rows = @max(@as(usize, 1), semi_s_max) * block;
++            x.semi_emb = try x.alloc(c_rows * H * 2);
++            x.semi_proj = try x.alloc(c_rows * H * 2);
++            x.semi_cids = try x.alloc(c_rows * 4);
++            // Precompute normalized mask token embedding once for CausalTokenInjector & D_m inputs.
++            const mask_id = [1]i32{@intCast(mask_token)};
++            try cuda.copy_source.enqueue(x.d, x.semi_cids, std.mem.asBytes(&mask_id), x.s);
++            try ops.embed(&x.tk.ops, x.s, x.semi_cids, 1, x.target.embed, x.target.embed_norm, x.mask_emb, H, x.target_eps);
++        }
+         var part: usize = 0;
+-        const b16_s_max = if (x.block_cap == max_block) @min(max_batch, x.b16_max_streams) else 0;
++        const b16_s_max = if (!x.semiar and x.block_cap == max_block) @min(max_batch, x.b16_max_streams) else 0;
++        const wide_s_max = @max(b16_s_max, semi_s_max);
+         for (x.layers) |l| {
+             for ([_]Lane{ l.qkv, l.o, l.gu, l.down, l.a_proj, l.m_proj }) |w| {
+                 for (1..max_batch + 1) |nb| part = @max(part, x.tk.lane.partBytes(nb * block, w));
+-                for (1..b16_s_max + 1) |nb| part = @max(part, x.tk.lane.partBytes(nb * max_block, w));
++                for (1..wide_s_max + 1) |nb| part = @max(part, x.tk.lane.partBytes(nb * max_block, w));
+             }
+             for (1..R + 1) |m| part = @max(part, x.tk.lane.partBytes(m, l.kv));
+         }
+         for (1..R + 1) |m| part = @max(part, x.tk.lane.partBytes(m, x.fc));
++        if (x.tok_proj) |tp| {
++            for (1..semi_s_max + 1) |nb| part = @max(part, x.tk.lane.partBytes(nb * block, tp));
++        }
+         for (1..max_batch + 1) |nb| {
+             part = @max(part, x.tk.lane.partBytes(nb * block, x.draftHead()));
+             part = @max(part, x.tk.lane.partBytes(nb * block, x.hproj));
+@@ -793,6 +917,14 @@ pub const Drafter = struct {
+             e.deinit();
+             g.* = null;
+         };
++        for (&x.semiar_pass0_graphs) |*row| for (row) |*g| if (g.*) |*e| {
++            e.deinit();
++            g.* = null;
++        };
++        for (&x.semiar_next_graphs) |*row| for (row) |*kg| for (kg) |*g| if (g.*) |*e| {
++            e.deinit();
++            g.* = null;
++        };
+         var lit = x.lanes.valueIterator();
+         while (lit.next()) |l| l.suffix.deinit(x.gpa);
+         x.lanes.deinit(x.gpa);
+@@ -816,23 +948,25 @@ pub const Drafter = struct {
+ 
+     /// `streams` slots' rings, allocated now (the host's count); a smaller count than held keeps them.
+     pub fn reserve(x: *Drafter, streams: u32) !void {
++        const walk_blk = if (x.semiar) semiar_max_block else x.block_cap;
+         while (x.slots.items.len < streams) {
+             const ring = try x.slotAlloc(ring_bytes);
+-            const walk = try x.slotAlloc(walkWords(x.block_cap) * 4); // int32 [block_cap] path, fp32 [block_cap] chances, [depth] laws
+-            try x.slots.append(x.gpa, .{ .ring = ring, .walk = walk });
++            const walk = try x.slotAlloc(walkWords(walk_blk) * 4);
++            const semi_state = if (x.semiar) try x.slotAlloc(semiar.state_bytes) else 0;
++            try x.slots.append(x.gpa, .{ .ring = ring, .walk = walk, .semi_state = semi_state });
+         }
+     }
+ 
+     fn slotAlloc(x: *Drafter, bytes: usize) !u64 {
+         var b = try DeviceBuffer.alloc(x.d, bytes);
+         errdefer b.free();
+-        try x.slot_bufs.append(x.gpa, b);
+         try x.d.check(x.d.api.cuMemsetD8_v2(b.ptr, 0, bytes), "cuMemsetD8");
++        try x.slot_bufs.append(x.gpa, b);
+         return b.ptr;
+     }
+ 
+     pub fn drafter(x: *Drafter) dr.Drafter {
+-        return .{ .kind = "DFlash2", .ptr = x, .vtable = &.{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn, .tree = treeFn, .chances = chancesFn } };
++        return .{ .kind = if (x.semiar) "DFlash2-SemiAR" else "DFlash2", .ptr = x, .vtable = &.{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn, .tree = treeFn, .chances = chancesFn } };
+     }
+ 
+     fn self(ptr: *anyopaque) *Drafter {
+@@ -846,23 +980,24 @@ pub const Drafter = struct {
+     fn factsFn(ptr: *anyopaque) dr.Facts {
+         const x = self(ptr);
+         const d_cap = x.depthCap();
+-        const b16_on = x.block_cap == max_block and x.b16_max_streams > 0;
+-        const costs: []const HoldCost = if (!costsOn()) &.{} else if (b16_on and pricingV2On()) &hold_costs_v2_b16 else if (pricingV2On()) &hold_costs_v2 else if (repriceOn()) &hold_costs else &hold_costs_old;
++        const b16_on = !x.semiar and x.block_cap == max_block and x.b16_max_streams > 0;
++        const semiar_adapt = x.semiar and x.semiar_policy.adaptiveCap() > 0;
++        const costs: []const HoldCost = if (!costsOn()) &.{} else if (x.semiar and x.semiar_policy.max_blocks > 1 and pricingV2On()) &hold_costs_v2_semiar else if (b16_on and pricingV2On()) &hold_costs_v2_b16 else if (pricingV2On()) &hold_costs_v2 else if (repriceOn()) &hold_costs else &hold_costs_old;
+         return .{
+             .depth = d_cap,
+             .step_ms = 0,
+             .fixed_block = true,
+             .plain_guard = true,
+             .batched = true,
+-            .stream_bytes = laneBytes(),
++            .stream_bytes = x.streamBytes(),
+             .hold_costs = costs,
+             .chances = x.chances,
+             .slack = if (x.chances) d_cap else 0,
+             .confidence_floor = x.confidence_floor,
+             .fresh_holds = x.vcap,
+             .fresh_lone = x.vcap,
+-            .adaptive_max_streams = if (b16_on) @intCast(x.b16_max_streams) else 0,
+-            .adaptive_cap = if (b16_on) depth else 0,
++            .adaptive_max_streams = if (semiar_adapt) @intCast(x.semiar_policy.max_streams) else if (b16_on) @intCast(x.b16_max_streams) else 0,
++            .adaptive_cap = if (semiar_adapt) x.semiar_policy.adaptiveCap() else if (b16_on) depth else 0,
+         };
+     }
+ 
+@@ -896,7 +1031,7 @@ pub const Drafter = struct {
+             x.synced = true;
+         }
+         const blk: usize = l.block_used;
+-        const words: usize = if (l.bv) walkWords(blk) else 2 * blk;
++        const words: usize = if (l.bv) 2 * blk + @as(usize, l.held) * 2 * top else 2 * blk;
+         try cuda.memory.download(x.d, x.slots.items[l.slot].walk, std.mem.sliceAsBytes(l.walk[0..words]));
+         for (0..l.held) |i| if (l.walk[1 + i] >= x.vocab) return error.DraftNonfinite;
+         l.fetched = true;
+@@ -906,8 +1041,8 @@ pub const Drafter = struct {
+     fn maybeSplice(x: *Drafter, l: *LaneState) void {
+         // Mode 2 Hybrid Splice (greedy only, VCAP chances active & synced): splice a strong suffix match onto DFlash2's tail.
+         const trim_ok = x.chances and (x.lanes.count() <= 1 or x.chances_shared);
+-        if (x.suffix_cfg.enabled and x.suffix_cfg.splice_min > 0 and trim_ok and l.suffix_synced and !l.suffix_hit and !l.sampled and !l.bv and l.held >= 3 and l.held <= max_depth) {
+-            var df_chances: [max_depth]f64 = undefined;
++        if (x.suffix_cfg.enabled and x.suffix_cfg.splice_min > 0 and trim_ok and l.suffix_synced and !l.suffix_hit and !l.sampled and !l.bv and l.held >= 3 and l.held <= semiar_max_depth) {
++            var df_chances: [semiar_max_depth]f64 = undefined;
+             var run: f64 = 1.0;
+             const use_fine = b16.useFineLandingForBlock(x.fine_landing_on, l.block_used);
+             for (0..l.held) |i| {
+@@ -934,13 +1069,17 @@ pub const Drafter = struct {
+     }
+ 
+     /// Wide copy-only suffix override (`16..31` drafts, `32` verify rows) delivered as a host chain
+-    /// (`parents = null`); returns `null` on standard DFlash2 or `<= 15`-draft rounds for zero overhead.
+-    fn treeFn(ptr: *anyopaque, s: *Stream, gpa: std.mem.Allocator) anyerror!?lanes.stream.Held {
++    /// (`parents = null`); for Semi-AR checkpoints, reports the actual adaptive held count (`7`, `15`, `23`, or
++    /// non-wide suffix length) with zero allocation (`tokens = null`); returns `null` for standard DFlash2.
++    fn treeFn(ptr: *anyopaque, s: *Stream, gpa: std.mem.Allocator) anyerror!?Held {
+         const x = self(ptr);
+         const l = x.lanes.getPtr(s) orelse return null;
+-        if (!l.suffix_hit or !l.suffix_wide or l.held == 0) return null;
+-        const toks = try gpa.dupe(u32, l.suffix_tokens[0..l.held]);
+-        return .{ .count = l.held, .tokens = toks, .parents = null };
++        if (l.suffix_hit and l.suffix_wide and l.held > 0) {
++            const toks = try gpa.dupe(u32, l.suffix_tokens[0..l.held]);
++            return .{ .count = l.held, .tokens = toks, .parents = null };
++        }
++        if (x.semiar) return .{ .count = l.held };
++        return null;
+     }
+ 
+     /// Each held draft's chance of landing, its predecessors' included: the selector's own probability, calibrated by
+@@ -1110,7 +1249,9 @@ pub const Drafter = struct {
+                     ring_h[off + r] = sl.ring;
+                 }
+                 off += n;
+-                l.end = item.start + f.rows;
++                const item_end = item.start + f.rows;
++                l.from = ring_live.retainedFrom(l.from, l.end, item.start, item_end, window);
++                l.end = item_end;
+                 l.held = 0;
+                 l.fetched = false;
+                 l.suffix_synced = false;
+@@ -1157,6 +1298,7 @@ pub const Drafter = struct {
+                 const sl = &x.slots.items[l.slot];
+                 try x.ingest(sl.ring, f.buffer + f.offset + skip * row_bytes, want_start, n);
+                 traced_rows += n;
++                l.from = @max(l.from, ring_live.retainedFrom(l.from, l.end, item.start, item_end, window));
+                 l.end = item_end;
+                 l.held = 0;
+                 l.fetched = false;
+@@ -1174,7 +1316,9 @@ pub const Drafter = struct {
+             any_prompt = any_prompt or item.prompt;
+             try x.ingest(sl.ring, f.buffer + f.offset + skip * row_bytes, item.start + skip, n);
+             traced_rows += n;
+-            l.end = item.start + f.rows; // rows past a rewound end are rewritten in place
++            const item_end = item.start + f.rows;
++            l.from = ring_live.retainedFrom(l.from, l.end, item.start, item_end, window);
++            l.end = item_end; // rows past a rewound end are rewritten in place
+             l.held = 0;
+             l.fetched = false;
+             l.suffix_synced = false;
+@@ -1281,7 +1425,7 @@ pub const Drafter = struct {
+             var b: cuda.Args = .{};
+             b.add(x.pv);
+             b.add(x.pi);
+-            b.add(@as(i32, @intCast(chunks)));
++            b.add(@as(i32, @intCast(V)));
+             b.add(x.hot_ids);
+             b.add(x.cand);
+             try go(x.k.top16_merge, x.s, .{ .x = @intCast(M) }, 256, &b);
+@@ -1385,7 +1529,7 @@ pub const Drafter = struct {
+                 ) else suffix_mod.OverrideResult{};
+                 if (ov.valid > 0) {
+                     l.anchor = anchor;
+-                    l.held = @intCast(if (ov.wide) ov.valid else base_held);
++                    l.held = @intCast(if (ov.wide or x.semiar) ov.valid else base_held);
+                     l.fetched = true;
+                     l.bv = false;
+                     l.bv_stats = false;
+@@ -1409,11 +1553,459 @@ pub const Drafter = struct {
+         }
+     }
+ 
++    /// Semi-AR Pass 0 (`D_0`, 8 rows/stream): exact DFlash2 b8 backbone + head, writing into stride-24 walk buffer.
++    fn passSemiar0(x: *Drafter, S: usize, keyed: bool) !void {
++        const M = S * block;
++        try ops.embed(&x.tk.ops, x.s, x.ids, M, x.target.embed, x.target.embed_norm, x.x, H, x.target_eps);
++        for (x.layers, 0..) |l, li| {
++            try x.normRows(x.x, l.in_norm, x.y, M);
++            try x.mm_(x.y, H, M, l.a_proj, x.dyn);
++            try x.conv(x.y, 0, l.a_base, x.y2, false, M, block);
++            try x.mm_(x.y2, H, M, l.qkv, x.qkv);
++            {
++                var a: cuda.Args = .{};
++                a.add(x.qkv);
++                a.add(@as(i32, qkv_width));
++                for ([_]u64{ l.q_norm, l.k_norm, x.bpos }) |v| a.add(v);
++                a.add(eps);
++                a.add(theta);
++                for ([_]u64{ x.q, x.kb, x.vb }) |v| a.add(v);
++                try go(x.k.block_qkv, x.s, .{ .x = @intCast(M), .y = q_heads + kv_heads }, 64, &a);
++            }
++            {
++                var a: cuda.Args = .{};
++                for ([_]u64{ x.q, x.kb, x.vb, x.rings, x.starts, x.froms }) |v| a.add(v);
++                a.add(@as(i32, @intCast(li)));
++                a.add(@as(f32, 1.0 / @sqrt(@as(f32, head_dim))));
++                for ([_]u64{ x.pm, x.pl, x.pacc }) |v| a.add(v);
++                a.add(@as(i32, block));
++                const attn_fn = if (sharedAttnOn()) x.k.attn_part_sh else x.k.attn_part;
++                try go(attn_fn, x.s, .{ .x = @intCast(S), .y = kv_heads, .z = attn_chunks }, block * 32, &a);
++                var b: cuda.Args = .{};
++                for ([_]u64{ x.pm, x.pl, x.pacc, x.att }) |v| b.add(v);
++                try go(x.k.attn_merge, x.s, .{ .x = @intCast(M), .y = q_heads }, head_dim, &b);
++            }
++            try x.mm_(x.att, q_width, M, l.o, x.a);
++            try x.conv(x.a, 1, l.a_base + 2 * H * 2, x.x, true, M, block);
++            try x.normRows(x.x, l.post_norm, x.y, M);
++            try x.mm_(x.y, H, M, l.m_proj, x.dyn);
++            try x.conv(x.y, 0, l.m_base, x.y2, false, M, block);
++            try x.mm_(x.y2, H, M, l.gu, x.gu);
++            {
++                var a: cuda.Args = .{};
++                a.add(x.gu);
++                a.add(x.act);
++                a.add(@as(i32, inter));
++                try go(x.k.swiglu, x.s, .{ .x = @intCast(M), .y = (inter + 1023) / 1024 }, 256, &a);
++            }
++            try x.mm_(x.act, inter, M, l.down, x.a);
++            try x.conv(x.a, 1, l.m_base + 2 * H * 2, x.x, true, M, block);
++        }
++        try x.normRows(x.x, x.norm, x.y, M);
++        const head = x.draftHead();
++        try x.mm_(x.y, H, M, head, x.logits);
++        const V = x.headRows();
++        const chunks = (V + chunk_cols - 1) / chunk_cols;
++        {
++            var a: cuda.Args = .{};
++            a.add(x.logits);
++            a.add(@as(i32, @intCast(V)));
++            a.add(x.pv);
++            a.add(x.pi);
++            const top16_fn = if (top16RadixOn()) x.k.top16_part_radix else x.k.top16_part;
++            try go(top16_fn, x.s, .{ .x = @intCast(M), .y = @intCast(chunks) }, 256, &a);
++            var b: cuda.Args = .{};
++            b.add(x.pv);
++            b.add(x.pi);
++            b.add(@as(i32, @intCast(V)));
++            b.add(x.hot_ids);
++            b.add(x.cand);
++            try go(x.k.top16_merge, x.s, .{ .x = @intCast(M) }, 256, &b);
++        }
++        try x.tk.lane.matmulOut(x.s, x.y, H, M, x.hproj, x.g, .f32, x.part);
++        {
++            var a: cuda.Args = .{};
++            for ([_]u64{ x.ids, x.cand, x.g, x.pred, x.succ, x.walks }) |v| a.add(v);
++            a.add(cap);
++            a.add(if (keyed) x.keys else @as(u64, 0));
++            a.add(@as(i32, semiar_max_block));
++            a.add(@as(i32, 0));
++            try go(x.k.select_semiar, x.s, .{ .x = @intCast(S) }, 256, &a);
++        }
++    }
++
++    fn convCarry(x: *Drafter, z: u64, which: i32, base: u64, out: u64, add: bool, M: usize, layer: usize, side: i32, in_buf: i32, out_buf: i32) !void {
++        var a: cuda.Args = .{};
++        for ([_]u64{ z, x.dyn }) |v| a.add(v);
++        a.add(which);
++        for ([_]u64{ base, out }) |v| a.add(v);
++        a.add(@as(i32, @intFromBool(add)));
++        a.add(@as(i32, H));
++        a.add(x.semi_states);
++        a.add(@as(i32, @intCast(layer)));
++        a.add(side);
++        a.add(in_buf);
++        a.add(out_buf);
++        try go(x.k.conv_carry, x.s, .{ .x = @intCast(M) }, 256, &a);
++    }
++
++    /// Semi-AR Pass `pass_idx` (`1` = `[C_0, D_1]` or `2` = `[C_1, D_2]`):
++    /// 16 backbone rows/stream (`[C_{m-1}, D_m]`), block-causal attention + conv carry, ONLY 8 LM-head rows (`D_m`)!
++    fn passSemiarNext(x: *Drafter, S: usize, keyed: bool, pass_idx: usize) !void {
++        const M = S * 2 * block;
++        const M_d = S * block;
++        const skip_slot0: i32 = if (pass_idx == 1) 1 else 0;
++        const past_commit: i32 = @intCast((pass_idx - 1) * block);
++        const save_commit: i32 = if (pass_idx == 1 and x.semiar_policy.max_blocks >= 3) 1 else 0;
++        const conv_in_buf: i32 = if (pass_idx == 1) -1 else 0;
++        const conv_out_buf: i32 = if (pass_idx == 1 and x.semiar_policy.max_blocks >= 3) 0 else -1;
++
++        try ops.embed(&x.tk.ops, x.s, x.semi_cids, M_d, x.target.embed, x.target.embed_norm, x.semi_emb, H, x.target_eps);
++        try x.mm_(x.semi_emb, H, M_d, x.tok_proj.?, x.semi_proj);
++        {
++            var a: cuda.Args = .{};
++            for ([_]u64{ x.mask_emb, x.semi_emb, x.semi_proj, x.tok_gate, x.mask_gate, x.x }) |v| a.add(v);
++            a.add(@as(i32, H));
++            a.add(skip_slot0);
++            try go(x.k.tok_inject, x.s, .{ .x = @intCast(M) }, 256, &a);
++        }
++        for (x.layers, 0..) |l, li| {
++            try x.normRows(x.x, l.in_norm, x.y, M);
++            try x.mm_(x.y, H, M, l.a_proj, x.dyn);
++            try x.convCarry(x.y, 0, l.a_base, x.y2, false, M, li, 0, conv_in_buf, conv_out_buf);
++            try x.mm_(x.y2, H, M, l.qkv, x.qkv);
++            {
++                var a: cuda.Args = .{};
++                a.add(x.qkv);
++                a.add(@as(i32, qkv_width));
++                for ([_]u64{ l.q_norm, l.k_norm, x.bpos }) |v| a.add(v);
++                a.add(eps);
++                a.add(theta);
++                for ([_]u64{ x.q, x.kb, x.vb }) |v| a.add(v);
++                try go(x.k.block_qkv, x.s, .{ .x = @intCast(M), .y = q_heads + kv_heads }, 64, &a);
++            }
++            {
++                var a: cuda.Args = .{};
++                for ([_]u64{ x.q, x.kb, x.vb, x.rings, x.starts, x.froms, x.semi_states }) |v| a.add(v);
++                a.add(@as(i32, @intCast(li)));
++                a.add(@as(f32, 1.0 / @sqrt(@as(f32, head_dim))));
++                for ([_]u64{ x.pm, x.pl, x.pacc }) |v| a.add(v);
++                a.add(past_commit);
++                a.add(save_commit);
++                try go(x.k.attn_part_semiar, x.s, .{ .x = @intCast(S), .y = kv_heads, .z = attn_chunks }, 16 * 32, &a);
++                var b: cuda.Args = .{};
++                for ([_]u64{ x.pm, x.pl, x.pacc, x.att }) |v| b.add(v);
++                try go(x.k.attn_merge, x.s, .{ .x = @intCast(M), .y = q_heads }, head_dim, &b);
++            }
++            try x.mm_(x.att, q_width, M, l.o, x.a);
++            try x.convCarry(x.a, 1, l.a_base + 2 * H * 2, x.x, true, M, li, 1, conv_in_buf, conv_out_buf);
++            try x.normRows(x.x, l.post_norm, x.y, M);
++            try x.mm_(x.y, H, M, l.m_proj, x.dyn);
++            try x.convCarry(x.y, 0, l.m_base, x.y2, false, M, li, 2, conv_in_buf, conv_out_buf);
++            try x.mm_(x.y2, H, M, l.gu, x.gu);
++            {
++                var a: cuda.Args = .{};
++                a.add(x.gu);
++                a.add(x.act);
++                a.add(@as(i32, inter));
++                try go(x.k.swiglu, x.s, .{ .x = @intCast(M), .y = (inter + 1023) / 1024 }, 256, &a);
++            }
++            try x.mm_(x.act, inter, M, l.down, x.a);
++            try x.convCarry(x.a, 1, l.m_base + 2 * H * 2, x.x, true, M, li, 3, conv_in_buf, conv_out_buf);
++        }
++        // Extract ONLY the 8 draft rows D_m (rows 8..15) per stream for LM head + top-16 + selector!
++        {
++            var a: cuda.Args = .{};
++            for ([_]u64{ x.x, x.norm, x.y }) |v| a.add(v);
++            a.add(@as(i32, H));
++            a.add(eps);
++            a.add(@as(i32, 2 * block));
++            a.add(@as(i32, block));
++            a.add(@as(i32, block));
++            try go(x.k.norm_slice, x.s, .{ .x = @intCast(M_d) }, 256, &a);
++        }
++        const head = x.draftHead();
++        try x.mm_(x.y, H, M_d, head, x.logits);
++        const V = x.headRows();
++        const chunks = (V + chunk_cols - 1) / chunk_cols;
++        {
++            var a: cuda.Args = .{};
++            a.add(x.logits);
++            a.add(@as(i32, @intCast(V)));
++            a.add(x.pv);
++            a.add(x.pi);
++            const top16_fn = if (top16RadixOn()) x.k.top16_part_radix else x.k.top16_part;
++            try go(top16_fn, x.s, .{ .x = @intCast(M_d), .y = @intCast(chunks) }, 256, &a);
++            var b: cuda.Args = .{};
++            b.add(x.pv);
++            b.add(x.pi);
++            b.add(@as(i32, @intCast(V)));
++            b.add(x.hot_ids);
++            b.add(x.cand);
++            try go(x.k.top16_merge, x.s, .{ .x = @intCast(M_d) }, 256, &b);
++        }
++        try x.tk.lane.matmulOut(x.s, x.y, H, M_d, x.hproj, x.g, .f32, x.part);
++        {
++            var a: cuda.Args = .{};
++            for ([_]u64{ x.ids, x.cand, x.g, x.pred, x.succ, x.walks }) |v| a.add(v);
++            a.add(cap);
++            a.add(if (keyed) x.keys else @as(u64, 0));
++            a.add(@as(i32, semiar_max_block));
++            a.add(@as(i32, @intCast(pass_idx)));
++            try go(x.k.select_semiar, x.s, .{ .x = @intCast(S) }, 256, &a);
++        }
++    }
++
++    fn launchSemiarPass0(x: *Drafter, S: usize, keyed: bool) !void {
++        if (draftGraphsOn() and S <= max_batch) {
++            const g = &x.semiar_pass0_graphs[S][@intFromBool(keyed)];
++            if (g.* == null) {
++                try x.s.synchronize();
++                try cuda.graph.beginCapture(x.s, .thread_local);
++                x.passSemiar0(S, keyed) catch |e| {
++                    if (cuda.graph.endCapture(x.s)) |cg| {
++                        var gg = cg;
++                        gg.deinit();
++                    } else |_| {}
++                    return e;
++                };
++                var cg = try cuda.graph.endCapture(x.s);
++                defer cg.deinit();
++                g.* = try cg.instantiate();
++            }
++            try g.*.?.launchOn(x.s);
++        } else {
++            try x.passSemiar0(S, keyed);
++        }
++    }
++
++    fn launchSemiarNext(x: *Drafter, S: usize, keyed: bool, pass_idx: usize) !void {
++        if (draftGraphsOn() and S <= max_batch) {
++            const g = &x.semiar_next_graphs[S][@intFromBool(keyed)][pass_idx - 1];
++            if (g.* == null) {
++                try x.s.synchronize();
++                try cuda.graph.beginCapture(x.s, .thread_local);
++                x.passSemiarNext(S, keyed, pass_idx) catch |e| {
++                    if (cuda.graph.endCapture(x.s)) |cg| {
++                        var gg = cg;
++                        gg.deinit();
++                    } else |_| {}
++                    return e;
++                };
++                var cg = try cuda.graph.endCapture(x.s);
++                defer cg.deinit();
++                g.* = try cg.instantiate();
++            }
++            try g.*.?.launchOn(x.s);
++        } else {
++            try x.passSemiarNext(S, keyed, pass_idx);
++        }
++    }
++
++    /// Adaptive Semi-AR `1x8 / 2x8 / 3x8` speculation batch for `S` streams (`eff_blocks` in 2..3).
++    fn holdBatchSemiar(x: *Drafter, items: []const dr.Hold, eff_blocks: usize) !void {
++        const S = items.len;
++        const M0 = S * block;
++        if (S * 2 * block > x.max_rows_alloc) return error.DraftDepth;
++        var ids: [max_rows]i32 = undefined;
++        var bpos: [max_rows_cap]i32 = undefined;
++        var rings: [max_batch]u64 = undefined;
++        var starts: [max_batch]i64 = undefined;
++        var froms: [max_batch]i64 = undefined;
++        var walks: [max_batch]u64 = undefined;
++        var states: [max_batch]*LaneState = undefined;
++        var depths: [max_batch]u32 = undefined;
++        var keys: [max_batch]DraftKey = @splat(.{ .seed = 0, .inv_t = 0, .pos = 0 });
++        var keyed = false;
++        const max_span = eff_blocks * block;
++        const cap_depth: u32 = @intCast(max_span - 1);
++        for (items, 0..) |item, s| {
++            const l = x.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
++            if (item.lanes != null) return error.TreesNotBuilt;
++            if (item.depth == 0 or item.position == 0) return error.DraftDepth;
++            const anchor = item.position - 1;
++            if (l.end != anchor) return error.DraftContextGap;
++            if (anchor + max_span > std.math.maxInt(i32)) return error.DraftContextGap;
++            const sl = &x.slots.items[l.slot];
++            for (0..block) |t| {
++                ids[s * block + t] = @intCast(if (t == 0) item.pending else mask_token);
++                bpos[s * block + t] = @intCast(anchor + t);
++            }
++            rings[s] = sl.ring;
++            starts[s] = @intCast(anchor);
++            froms[s] = @intCast(l.from);
++            walks[s] = sl.walk;
++            states[s] = l;
++            l.anchor = anchor;
++            l.block_used = semiar_max_block;
++            l.fetched = false;
++            l.bv = false;
++            if (keyedOn()) if (cuda.sample.ruleFor(item.sampling)) |r| {
++                keys[s] = .{ .seed = r.seed, .inv_t = r.inv_t, .pos = @intCast(item.position) };
++                if (bv.holds(r)) {
++                    keys[s].seed = bv.draftSeed(r.seed, (item.position << 16) ^ l.holds);
++                    keys[s].bv = 1;
++                    l.bv = true;
++                    l.bv_stats = false;
++                } else if (bv.stats() and bv.eligible(r)) {
++                    keys[s].bv = 2;
++                    l.bv = true;
++                    l.bv_stats = true;
++                }
++                keyed = true;
++            };
++            depths[s] = semiar.holdDepth(item.depth, cap_depth, keys[s].bv == 1);
++            l.holds += 1;
++        }
++        // --- Pass 0 (1x8, D_0) ---
++        try cuda.copy_source.enqueue(x.d, x.ids, std.mem.sliceAsBytes(ids[0..M0]), x.s);
++        try cuda.copy_source.enqueue(x.d, x.bpos, std.mem.sliceAsBytes(bpos[0..M0]), x.s);
++        try cuda.copy_source.enqueue(x.d, x.rings, std.mem.sliceAsBytes(rings[0..S]), x.s);
++        try cuda.copy_source.enqueue(x.d, x.starts, std.mem.sliceAsBytes(starts[0..S]), x.s);
++        try cuda.copy_source.enqueue(x.d, x.froms, std.mem.sliceAsBytes(froms[0..S]), x.s);
++        try cuda.copy_source.enqueue(x.d, x.walks, std.mem.sliceAsBytes(walks[0..S]), x.s);
++        if (keyed) try cuda.copy_source.enqueue(x.d, x.keys, std.mem.sliceAsBytes(keys[0..S]), x.s);
++        x.synced = false;
++        try x.launchSemiarPass0(S, keyed);
++
++        // Sync Pass 0, download 48 u32 (192 B/stream) of tokens+chances, decide which streams fire Pass 1.
++        try x.s.synchronize();
++        x.synced = true;
++        var act1: [max_batch]usize = undefined;
++        var s1: usize = 0;
++        for (0..S) |s| {
++            const l = states[s];
++            const sl = &x.slots.items[l.slot];
++            try cuda.memory.download(x.d, sl.walk, std.mem.sliceAsBytes(l.walk[0 .. 2 * semiar_max_block]));
++            const h0 = @min(depths[s], @as(u32, depth));
++            for (0..h0) |i| if (l.walk[1 + i] >= x.vocab) return error.DraftNonfinite;
++            l.held = h0;
++            l.fetched = !l.bv;
++            var p0: [depth]f32 = undefined;
++            for (0..depth) |i| p0[i] = @bitCast(l.walk[semiar_max_block + 1 + i]);
++            if (semiar.shouldContinuePass1(eff_blocks, depths[s], &p0, x.semiar_policy.tau1)) {
++                act1[s1] = s;
++                s1 += 1;
++            } else if (l.fetched) {
++                x.maybeSplice(l);
++            }
++        }
++        if (s1 > 0) {
++            // --- Pass 1 ([C_0, D_1], compacted to s1 active streams) ---
++            var cids: [max_rows]i32 = undefined;
++            var r_act: [max_batch]u64 = undefined;
++            var st_act: [max_batch]i64 = undefined;
++            var fr_act: [max_batch]i64 = undefined;
++            var wk_act: [max_batch]u64 = undefined;
++            var ss_act: [max_batch]u64 = undefined;
++            var k_act: [max_batch]DraftKey = @splat(.{ .seed = 0, .inv_t = 0, .pos = 0 });
++            var keyed1 = false;
++            for (act1[0..s1], 0..) |orig, idx| {
++                const l = states[orig];
++                const sl = &x.slots.items[l.slot];
++                for (0..block) |t| cids[idx * block + t] = @intCast(l.walk[t]);
++                for (0..2 * block) |t| bpos[idx * 2 * block + t] = @intCast(l.anchor + t);
++                r_act[idx] = sl.ring;
++                st_act[idx] = @intCast(l.anchor);
++                fr_act[idx] = @intCast(l.from);
++                wk_act[idx] = sl.walk;
++                ss_act[idx] = sl.semi_state;
++                k_act[idx] = keys[orig];
++                if (k_act[idx].inv_t > 0.0) keyed1 = true;
++            }
++            try cuda.copy_source.enqueue(x.d, x.semi_cids, std.mem.sliceAsBytes(cids[0 .. s1 * block]), x.s);
++            try cuda.copy_source.enqueue(x.d, x.bpos, std.mem.sliceAsBytes(bpos[0 .. s1 * 2 * block]), x.s);
++            try cuda.copy_source.enqueue(x.d, x.rings, std.mem.sliceAsBytes(r_act[0..s1]), x.s);
++            try cuda.copy_source.enqueue(x.d, x.starts, std.mem.sliceAsBytes(st_act[0..s1]), x.s);
++            try cuda.copy_source.enqueue(x.d, x.froms, std.mem.sliceAsBytes(fr_act[0..s1]), x.s);
++            try cuda.copy_source.enqueue(x.d, x.walks, std.mem.sliceAsBytes(wk_act[0..s1]), x.s);
++            try cuda.copy_source.enqueue(x.d, x.semi_states, std.mem.sliceAsBytes(ss_act[0..s1]), x.s);
++            if (keyed1) try cuda.copy_source.enqueue(x.d, x.keys, std.mem.sliceAsBytes(k_act[0..s1]), x.s);
++            x.synced = false;
++            try x.launchSemiarNext(s1, keyed1, 1);
++            for (act1[0..s1]) |orig| {
++                states[orig].held = @min(depths[orig], @as(u32, max_depth));
++                states[orig].fetched = false;
++            }
++
++            if (eff_blocks >= 3) {
++                try x.s.synchronize();
++                x.synced = true;
++                var act2: [max_batch]usize = undefined;
++                var s2: usize = 0;
++                for (act1[0..s1]) |orig| {
++                    const l = states[orig];
++                    const sl = &x.slots.items[l.slot];
++                    try cuda.memory.download(x.d, sl.walk, std.mem.sliceAsBytes(l.walk[0 .. 2 * semiar_max_block]));
++                    for (depth..l.held) |i| if (l.walk[1 + i] >= x.vocab) return error.DraftNonfinite;
++                    l.fetched = !l.bv;
++                    var p0: [depth]f32 = undefined;
++                    var p1: [block]f32 = undefined;
++                    for (0..depth) |i| p0[i] = @bitCast(l.walk[semiar_max_block + 1 + i]);
++                    for (0..block) |i| p1[i] = @bitCast(l.walk[semiar_max_block + 1 + depth + i]);
++                    if (semiar.shouldContinuePass2(eff_blocks, depths[orig], &p0, &p1, x.semiar_policy.tau2)) {
++                        act2[s2] = orig;
++                        s2 += 1;
++                    } else if (l.fetched) {
++                        x.maybeSplice(l);
++                    }
++                }
++                if (s2 > 0) {
++                    // --- Pass 2 ([C_1, D_2], compacted to s2 active streams) ---
++                    var keyed2 = false;
++                    for (act2[0..s2], 0..) |orig, idx| {
++                        const l = states[orig];
++                        const sl = &x.slots.items[l.slot];
++                        for (0..block) |t| cids[idx * block + t] = @intCast(l.walk[block + t]);
++                        for (0..2 * block) |t| bpos[idx * 2 * block + t] = @intCast(l.anchor + block + t);
++                        r_act[idx] = sl.ring;
++                        st_act[idx] = @intCast(l.anchor);
++                        fr_act[idx] = @intCast(l.from);
++                        wk_act[idx] = sl.walk;
++                        ss_act[idx] = sl.semi_state;
++                        k_act[idx] = keys[orig];
++                        if (k_act[idx].inv_t > 0.0) keyed2 = true;
++                    }
++                    try cuda.copy_source.enqueue(x.d, x.semi_cids, std.mem.sliceAsBytes(cids[0 .. s2 * block]), x.s);
++                    try cuda.copy_source.enqueue(x.d, x.bpos, std.mem.sliceAsBytes(bpos[0 .. s2 * 2 * block]), x.s);
++                    try cuda.copy_source.enqueue(x.d, x.rings, std.mem.sliceAsBytes(r_act[0..s2]), x.s);
++                    try cuda.copy_source.enqueue(x.d, x.starts, std.mem.sliceAsBytes(st_act[0..s2]), x.s);
++                    try cuda.copy_source.enqueue(x.d, x.froms, std.mem.sliceAsBytes(fr_act[0..s2]), x.s);
++                    try cuda.copy_source.enqueue(x.d, x.walks, std.mem.sliceAsBytes(wk_act[0..s2]), x.s);
++                    try cuda.copy_source.enqueue(x.d, x.semi_states, std.mem.sliceAsBytes(ss_act[0..s2]), x.s);
++                    if (keyed2) try cuda.copy_source.enqueue(x.d, x.keys, std.mem.sliceAsBytes(k_act[0..s2]), x.s);
++                    x.synced = false;
++                    try x.launchSemiarNext(s2, keyed2, 2);
++                    for (act2[0..s2]) |orig| {
++                        states[orig].held = @min(depths[orig], @as(u32, semiar_max_depth));
++                        states[orig].fetched = false;
++                    }
++                }
++            }
++        }
++        x.passes += 1;
++        if (std.c.getenv("TF_INKLING2_DFLASH2_LOG") != null) {
++            if (!x.synced) {
++                try x.s.synchronize();
++                x.synced = true;
++            }
++            for (0..S) |s| {
++                const l = states[s];
++                try x.fetch(l);
++                std.log.info("dflash2-semiar pass {d}: stream {d} held={d} anchor {d} at {d} drafts {any}", .{ x.passes, s, l.held, l.walk[0], l.anchor, l.walk[1 .. 1 + l.held] });
++            }
++        }
++    }
++
+     fn holdBatch(x: *Drafter, items: []const dr.Hold) !void {
+         const S = items.len;
+         var max_req: u32 = 0;
+         for (items) |item| max_req = @max(max_req, item.depth);
+-        const cur_block: usize = b16.chooseBlockSize(x.block_cap, x.b16_max_streams, S, max_req);
++        if (x.semiar) {
++            const eff_blocks = x.semiar_policy.effectiveMaxBlocks(S, max_req);
++            if (eff_blocks >= 2) return x.holdBatchSemiar(items, eff_blocks);
++        }
++        const cur_block: usize = if (x.semiar) block else b16.chooseBlockSize(x.block_cap, x.b16_max_streams, S, max_req);
+         const cur_depth: u32 = @intCast(cur_block - 1);
+         const M = S * cur_block;
+         if (M > x.max_rows_alloc) return error.DraftDepth;
+@@ -1516,83 +2108,23 @@ fn go(f: cuda.Function, s: cuda.Stream, grid: cuda.Dim3, threads: u32, a: *cuda.
+     try cuda.launch.launch(f, .{ .grid = grid, .block = .{ .x = threads } }, s, a);
+ }
+ 
+-/// Whether `dir` holds a DFlash2 draft model (a config.json with a dflash_config), not a target checkpoint.
++/// Whether `dir` holds a DFlash2 or Semi-AR Block-Causal DFlash2 draft model, not a target checkpoint.
+ pub fn isDFlash2(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
+     if (std.mem.endsWith(u8, dir, ".safetensors")) return false;
+     const path = std.fs.path.join(gpa, &.{ dir, "config.json" }) catch return false;
+     defer gpa.free(path);
+     const text = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20)) catch return false;
+     defer gpa.free(text);
+-    const p = std.json.parseFromSlice(std.json.Value, gpa, text, .{}) catch return false;
+-    defer p.deinit();
+-    if (p.value != .object) return false;
+-    return p.value.object.get("dflash_config") != null;
+-}
+-
+-fn int(o: std.json.ObjectMap, key: []const u8) ?i64 {
+-    const v = o.get(key) orelse return null;
+-    return switch (v) {
+-        .integer => |i| i,
+-        else => null,
+-    };
+-}
+-
+-fn num(o: std.json.ObjectMap, key: []const u8) ?f64 {
+-    const v = o.get(key) orelse return null;
+-    return switch (v) {
+-        .integer => |i| @floatFromInt(i),
+-        .float => |f| f,
+-        else => null,
+-    };
++    return semiar.isDFlash2ConfigJson(gpa, text);
+ }
+ 
+-fn is(o: std.json.ObjectMap, key: []const u8, want: i64) bool {
+-    const v = int(o, key) orelse return false;
+-    return v == want;
+-}
+-
+-fn near(o: std.json.ObjectMap, key: []const u8, want: f32) bool {
+-    const v = num(o, key) orelse return false;
+-    return @abs(v - want) <= 1e-6 * @abs(@as(f64, want));
+-}
+-
+-/// The draft's config.json must be the DFlash2 head this engine was written for (block_size 8 or 16).
+-fn admit(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !usize {
++/// The draft's config.json must be the DFlash2 (`b8`/`b16`) or Semi-AR Block-Causal DFlash2 (`1x8..3x8`) head.
++fn admit(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !semiar.AdmitInfo {
+     const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
+     defer gpa.free(path);
+     const text = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20)) catch return error.DFlash2MissingFile;
+     defer gpa.free(text);
+-    const p = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
+-    defer p.deinit();
+-    if (p.value != .object) return error.UnsupportedDFlash2Config;
+-    const o = p.value.object;
+-    const dcv = o.get("dflash_config") orelse return error.UnsupportedDFlash2Config;
+-    if (dcv != .object) return error.UnsupportedDFlash2Config;
+-    const dc = dcv.object;
+-    const bs_raw = int(dc, "block_size") orelse return error.UnsupportedDFlash2Config;
+-    if (bs_raw <= 0 or !b16.isSupportedBlockSize(@intCast(bs_raw))) return error.UnsupportedDFlash2Config;
+-    const bs: usize = @intCast(bs_raw);
+-    var ok = is(o, "hidden_size", hidden) and is(o, "num_hidden_layers", layers_n) and is(o, "num_attention_heads", q_heads) and
+-        is(o, "num_key_value_heads", kv_heads) and is(o, "head_dim", head_dim) and is(o, "intermediate_size", inter) and
+-        is(o, "sliding_window", window) and near(o, "rms_norm_eps", eps) and
+-        is(dc, "mask_token_id", mask_token) and is(dc, "selector_top_k", top) and
+-        is(dc, "selector_rank", rank) and is(dc, "conv_kernel_size", 2) and is(dc, "conv_group_size", group) and
+-        near(dc, "final_logit_softcapping", cap);
+-    if (o.get("rope_parameters")) |rp| {
+-        if (rp != .object or !near(rp.object, "rope_theta", theta)) ok = false;
+-    } else if (o.get("rope_theta") != null and !near(o, "rope_theta", theta)) ok = false;
+-    if (dc.get("selector_softcap_mode")) |m| {
+-        if (m != .string or !std.mem.eql(u8, m.string, "after_correction")) ok = false;
+-    }
+-    if (dc.get("target_layer_ids")) |tv| {
+-        if (tv != .array or tv.array.items.len != taps.len) {
+-            ok = false;
+-        } else for (tv.array.items, taps) |t, w| {
+-            if (t != .integer or t.integer != w) ok = false;
+-        }
+-    } else ok = false;
+-    if (!ok) return error.UnsupportedDFlash2Config;
+-    return bs;
++    return semiar.admitConfigJson(gpa, text);
+ }
+ 
+ /// TF_INKLING2_DFLASH2_TOP16_RADIX=0: disable radix top-16 selector in DFlash2.
+@@ -1623,3 +2155,20 @@ test "adaptive b16 hold_costs_v2_b16 matches exact hold_costs_v2 for c > 4 step-
+         }
+     }
+ }
++
++test "Semi-AR hold_costs_v2_semiar matches exact hold_costs_v2 for depth <= 7 and c > 4 step-down, monotonic through depth 23" {
++    const holdMs = lanes.hold_price.holdMs;
++    for (1..5) |s| {
++        for (1..8) |d| {
++            try std.testing.expectApproxEqAbs(holdMs(&hold_costs_v2, s, @intCast(d)), holdMs(&hold_costs_v2_semiar, s, @intCast(d)), 1e-12);
++        }
++        try std.testing.expect(holdMs(&hold_costs_v2_semiar, s, 15) > holdMs(&hold_costs_v2_semiar, s, 7));
++        try std.testing.expect(holdMs(&hold_costs_v2_semiar, s, 23) > holdMs(&hold_costs_v2_semiar, s, 15));
++    }
++    for (5..17) |s| {
++        for (1..24) |d| {
++            try std.testing.expectApproxEqAbs(holdMs(&hold_costs_v2, s, @intCast(d)), holdMs(&hold_costs_v2_semiar, s, @intCast(d)), 1e-12);
++        }
++    }
++    try std.testing.expect(laneBytesSemiar() - laneBytes() < 600 * 1024);
++}
+diff --git a/zig/src/families/inkling2/mini_dflash_b16.zig b/zig/src/families/inkling2/mini_dflash_b16.zig
+index 4ed19784a..0b230ddfe 100644
+--- a/zig/src/families/inkling2/mini_dflash_b16.zig
++++ b/zig/src/families/inkling2/mini_dflash_b16.zig
+@@ -129,11 +129,11 @@ pub fn resolveFineLanding(b16_on: bool, env_override: ?[]const u8) bool {
+     return b16_on;
+ }
+ 
+-/// Use `FineLanding` only on actual `b16` hold passes (`block_used == 16`, i.e., `c <= b16_max_streams`).
+-/// When adaptive step-down runs a `b8` hold (`block_used == 8` at `c > 4` or short grants `<= 7`), restore the
+-/// recipe's exact coarse `Landing` calibration so `c=8` does not over-prune medium-confidence drafts.
++/// Use `FineLanding` on wide hold passes (`block_used >= 16`: `b16` and Semi-AR `1x8/2x8/3x8` at `c <= max_streams`).
++/// When adaptive step-down runs a single-pass `b8` hold (`block_used == 8` at `c > 4` or short grants `<= 7`), restore
++/// the recipe's exact coarse `Landing` calibration so `c=8` does not over-prune medium-confidence drafts.
+ pub fn useFineLandingForBlock(fine_landing_on: bool, block_used: usize) bool {
+-    return fine_landing_on and block_used == block_max;
++    return fine_landing_on and block_used >= block_max;
+ }
+ 
+ test "adaptive b16 policy: block cap, stream threshold step-down, scratch sizing, and confidence floor" {
+diff --git a/zig/src/families/inkling2/mini_dflash_ring.zig b/zig/src/families/inkling2/mini_dflash_ring.zig
+new file mode 100644
+index 000000000..675bd1d08
+--- /dev/null
++++ b/zig/src/families/inkling2/mini_dflash_ring.zig
+@@ -0,0 +1,73 @@
++//! The DFlash2 drafter's context ring: the lowest committed position a stream's hold may still read.
++const std = @import("std");
++
++/// The lowest position still intact in a ring of `cap` slots after absorbing [start, end) onto [from, prev_end).
++/// A first absorb, or one after a gap, starts at `start`. Otherwise the rows an earlier range had already overwritten
++/// stay overwritten: the frontier never falls below `max(prev_end, end) - cap`. After a rewind of three or more rows
++/// the discarded tail had left newer rows in the lowest slots, and a hold would read them as the positions they wrap.
++pub fn retainedFrom(from: u64, prev_end: u64, start: u64, end: u64, cap: u64) u64 {
++    const first = start > prev_end or prev_end == 0;
++    const base = if (first) start else from;
++    const high = if (first) end else @max(prev_end, end);
++    return @max(base, high -| cap);
++}
++
++test "stock ring: after a rewind of three or more rows a hold reads no row the discarded tail left in a slot" {
++    const t = std.testing;
++    const w: u64 = 2048;
++    var slot: [2048]u64 = @splat(std.math.maxInt(u64)); // the last position written at p & 2047
++    var from: u64 = 0;
++    var end: u64 = 0;
++    // An absorb writes [start, stop) into the ring, then moves the frontier as the stock absorb paths do.
++    const absorb = struct {
++        fn go(s: *[2048]u64, f: *u64, e: *u64, start: u64, stop: u64) void {
++            for (@as(usize, @intCast(start))..@as(usize, @intCast(stop))) |p| s[p & 2047] = p;
++            f.* = retainedFrom(f.*, e.*, start, stop, 2048);
++            e.* = stop;
++        }
++    }.go;
++    // Block row j of a hold at `anchor` reads the committed positions from max(from, anchor + j - 2047) to the anchor.
++    const stale = struct {
++        fn go(s: *const [2048]u64, f: u64, anchor: u64) bool {
++            for (1..16) |j| {
++                var p = @max(f, anchor + j -| 2047);
++                while (p < anchor) : (p += 1) if (s[@intCast(p & 2047)] != p) return true;
++            }
++            return false;
++        }
++    }.go;
++    // A 2,048-row prompt, three decoded rows, then a replay of the last two: the discarded row 2050 sits in slot 2.
++    absorb(&slot, &from, &end, 0, w);
++    absorb(&slot, &from, &end, w, w + 3);
++    absorb(&slot, &from, &end, w - 2, w);
++    absorb(&slot, &from, &end, w, w + 1);
++    try t.expectEqual(@as(u64, w + 2), slot[2]);
++    try t.expectEqual(@as(u64, 3), from);
++    try t.expect(!stale(&slot, from, w));
++    try t.expect(stale(&slot, 0, w)); // a frontier that never advanced: row 1 reads position 2 as 2050
++    // Every rewind depth after 3 to 8 appended rows, then single rows, a gap and one long prompt.
++    for (3..9) |appended| {
++        for (0..appended + 1) |back| {
++            @memset(&slot, std.math.maxInt(u64));
++            from = 0;
++            end = 0;
++            absorb(&slot, &from, &end, 0, w);
++            absorb(&slot, &from, &end, w, w + appended);
++            const rewound = w + appended - back;
++            absorb(&slot, &from, &end, rewound - 2, rewound);
++            try t.expectEqual(@as(u64, appended), from);
++            try t.expect(!stale(&slot, from, rewound));
++            if (back > 2) try t.expect(stale(&slot, 0, rewound)); // a rewind of three is the first that reads a discarded row
++            for (0..5) |_| {
++                absorb(&slot, &from, &end, end, end + 1);
++                try t.expect(!stale(&slot, from, end));
++            }
++            const gap = end + 40;
++            absorb(&slot, &from, &end, gap, gap + 1); // a gap: a resumed sequence attends from its own start
++            try t.expectEqual(gap, from);
++            absorb(&slot, &from, &end, 0, 3 * w); // one long prompt: only its last window is in the ring
++            try t.expectEqual(2 * w, from);
++            try t.expect(!stale(&slot, from, 3 * w - 1));
++        }
++    }
++}
+diff --git a/zig/src/families/inkling2/mini_dflash_semiar.zig b/zig/src/families/inkling2/mini_dflash_semiar.zig
+new file mode 100644
+index 000000000..6c097400d
+--- /dev/null
++++ b/zig/src/families/inkling2/mini_dflash_semiar.zig
+@@ -0,0 +1,686 @@
++//! Semi-AR Block-Causal DFlash2 (`SemiARBlockCausalDFlash2`, `1x8 / 2x8 / 3x8` + `CausalTokenInjector`)
++//! policy, checkpoint admission, adaptive stopping thresholds, and CPU math reference for host verification.
++//!
++//! Preserves 100% zero-overhead standard DFlash2 (`b8` / `b16`) invariant: when a checkpoint is not
++//! `SemiARBlockCausalDFlash2`, none of the Semi-AR scratch buffers, weights, or kernels are activated.
++const std = @import("std");
++const b16 = @import("mini_dflash_b16.zig");
++
++pub const mini_block: usize = 8;
++pub const max_blocks_cap: usize = 3;
++pub const max_total_block: usize = max_blocks_cap * mini_block; // 24 rows (1 anchor + 23 drafts)
++pub const max_total_depth: usize = max_total_block - 1; // 23 drafts
++pub const default_max_streams: usize = 4;
++pub const default_high_c_blocks: usize = 1;
++pub const default_tau1: f64 = 0.50;
++pub const default_tau2: f64 = 0.50;
++
++pub const hidden: usize = 2304;
++pub const layers_n: usize = 5;
++pub const q_heads: usize = 32;
++pub const kv_heads: usize = 8;
++pub const head_dim: usize = 128;
++pub const inter: usize = 6912;
++pub const window: usize = 2048;
++pub const mask_token: u32 = 200056;
++pub const group: usize = 16;
++pub const rank: usize = 256;
++pub const top: usize = 16;
++pub const theta: f32 = 10000;
++pub const eps: f32 = 1e-6;
++pub const cap: f32 = 30;
++pub const taps = [_]u32{ 5, 23, 41, 48 };
++
++/// Per-lane Semi-AR state sizing (allocated ONLY for Semi-AR checkpoints):
++/// - Committed K & V: [5 layers][2 (K/V)][16 committed rows (C_0, C_1)][1024] bf16 = 327,680 B
++/// - Ping-pong conv boundary carry: [2 buffers][5 layers][4 sides][2304] bf16 = 184,320 B
++/// Total = 512,000 B (< 0.50 MB/lane, < 4.0 MB at c=8).
++pub const commit_cap: usize = 16;
++pub const kv_width: usize = kv_heads * head_dim;
++pub const state_kv_bytes: usize = layers_n * 2 * commit_cap * kv_width * 2;
++pub const state_conv_bytes: usize = 2 * layers_n * 4 * hidden * 2;
++pub const state_bytes: usize = state_kv_bytes + state_conv_bytes;
++
++pub const AdmitInfo = struct {
++    block_size: usize,
++    semiar: bool,
++    train_num_blocks: usize,
++};
++
++pub const Policy = struct {
++    max_blocks: usize = max_blocks_cap,
++    max_streams: usize = default_max_streams,
++    high_c_blocks: usize = default_high_c_blocks,
++    tau1: f64 = default_tau1,
++    tau2: f64 = default_tau2,
++
++    /// Effective max mini-blocks for a hold batch of `active_streams` requesting up to `max_req_depth` drafts.
++    pub fn effectiveMaxBlocks(p: Policy, active_streams: usize, max_req_depth: u32) usize {
++        if (active_streams == 0 or max_req_depth <= mini_block - 1) return 1;
++        const cap_blocks: usize = if (p.max_streams > 0 and active_streams > p.max_streams)
++            @min(p.max_blocks, p.high_c_blocks)
++        else
++            p.max_blocks;
++        const needed: usize = (@as(usize, max_req_depth) + mini_block) / mini_block; // 1..7->1, 8..15->2, 16..23->3
++        return std.math.clamp(@min(cap_blocks, needed), 1, max_blocks_cap);
++    }
++
++    /// Maximum depth cap advertised to `lanes` for this Semi-AR configuration (`max_blocks * 8 - 1`).
++    pub fn depthCap(p: Policy) u32 {
++        return @intCast(p.max_blocks * mini_block - 1);
++    }
++
++    /// Per-stream depth cap above `max_streams` (`high_c_blocks * 8 - 1`, or 0 if no step-down).
++    pub fn adaptiveCap(p: Policy) u32 {
++        if (p.max_blocks <= 1 or p.max_streams == 0 or p.high_c_blocks >= p.max_blocks) return 0;
++        return @intCast(p.high_c_blocks * mini_block - 1);
++    }
++
++    /// Max scratch rows needed across Pass 0 (`max_batch * 8`) and Pass 1/2 (`active_semiar * 16`).
++    pub fn maxScratchRows(p: Policy, max_batch: usize) usize {
++        const p0_rows = max_batch * mini_block;
++        if (p.max_blocks <= 1) return p0_rows;
++        const high_s = if (p.high_c_blocks > 1 or p.max_streams == 0) max_batch else @min(max_batch, p.max_streams);
++        return @max(p0_rows, high_s * 2 * mini_block);
++    }
++
++    /// Max active streams that can ever enter Pass 1/2 (`[C_{m-1}, D_m]`).
++    pub fn maxCommitStreams(p: Policy, max_batch: usize) usize {
++        if (p.max_blocks <= 1) return 0;
++        if (p.high_c_blocks > 1 or p.max_streams == 0) return max_batch;
++        return @min(max_batch, p.max_streams);
++    }
++};
++
++pub fn resolveMaxBlocks(ckpt_blocks: usize, env_override: ?[]const u8) error{UnsupportedDFlash2Config}!usize {
++    if (ckpt_blocks == 0 or ckpt_blocks > max_blocks_cap) return error.UnsupportedDFlash2Config;
++    const raw = env_override orelse return ckpt_blocks;
++    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
++    if (trimmed.len == 0) return ckpt_blocks;
++    const parsed = std.fmt.parseInt(usize, trimmed, 10) catch return error.UnsupportedDFlash2Config;
++    if (parsed == 0 or parsed > max_blocks_cap) return error.UnsupportedDFlash2Config;
++    return parsed;
++}
++
++pub fn resolveMaxStreams(max_blocks: usize, max_batch: usize, env_override: ?[]const u8) usize {
++    if (max_blocks <= 1) return 0;
++    if (env_override) |raw| {
++        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
++        if (trimmed.len > 0) {
++            if (std.fmt.parseInt(usize, trimmed, 10)) |v| return @min(v, max_batch) else |_| {}
++        }
++    }
++    return @min(default_max_streams, max_batch);
++}
++
++pub fn resolveHighCBlocks(max_blocks: usize, env_override: ?[]const u8) usize {
++    if (max_blocks <= 1) return 1;
++    if (env_override) |raw| {
++        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
++        if (trimmed.len > 0) {
++            if (std.fmt.parseInt(usize, trimmed, 10)) |v| {
++                return std.math.clamp(v, 1, max_blocks);
++            } else |_| {}
++        }
++    }
++    return @min(default_high_c_blocks, max_blocks);
++}
++
++pub fn resolveTau(default_val: f64, env_override: ?[]const u8) f64 {
++    const raw = env_override orelse return default_val;
++    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
++    if (trimmed.len == 0) return default_val;
++    const parsed = std.fmt.parseFloat(f64, trimmed) catch return default_val;
++    if (!std.math.isFinite(parsed)) return default_val;
++    return @max(parsed, 0.0);
++}
++
++/// Product of selector probabilities `chances[start .. start + len]` (clamped to [0, 1]; returns -1.0 on non-finite).
++pub fn blockProbProd(chances: []const f32) f64 {
++    var prod: f64 = 1.0;
++    for (chances) |c| {
++        if (!std.math.isFinite(c)) return -1.0;
++        if (!(c > 0.0)) return 0.0;
++        prod *= @min(@as(f64, c), 1.0);
++    }
++    return prod;
++}
++
++/// The verifier prices the entire prefix at once. Later passes see the first draws, so
++/// only pass 0's head scores can price block verification. Keyed races can still go wide.
++pub fn holdDepth(request: u32, limit: u32, block_verification: bool) u32 {
++    return @min(request, if (block_verification) mini_block - 1 else limit);
++}
++
++/// Adaptive Pass 0 -> Pass 1 gate: continue to `2x8` iff `max_blocks >= 2`, `req_depth > 7`, and `prod(p[0..6]) >= tau1`.
++pub fn shouldContinuePass1(max_blocks: usize, req_depth: u32, p_b0: []const f32, tau1: f64) bool {
++    if (max_blocks < 2 or req_depth <= mini_block - 1) return false;
++    if (p_b0.len < mini_block - 1) return false;
++    const prod = blockProbProd(p_b0[0 .. mini_block - 1]);
++    return prod >= 0.0 and prod >= tau1;
++}
++
++/// Adaptive Pass 1 -> Pass 2 gate: continue to `3x8` iff `max_blocks >= 3`, `req_depth > 15`, and `prod(p[0..14]) >= tau2`.
++pub fn shouldContinuePass2(max_blocks: usize, req_depth: u32, p_b0: []const f32, p_b1: []const f32, tau2: f64) bool {
++    if (max_blocks < 3 or req_depth <= 2 * mini_block - 1) return false;
++    if (p_b0.len < mini_block - 1 or p_b1.len < mini_block) return false;
++    const p0 = blockProbProd(p_b0[0 .. mini_block - 1]);
++    const p1 = blockProbProd(p_b1[0..mini_block]);
++    if (p0 < 0.0 or p1 < 0.0) return false;
++    return p0 * p1 >= tau2;
++}
++
++/// Whether parsed `config.json` text identifies a DFlash2 or Semi-AR Block-Causal DFlash2 checkpoint.
++pub fn isDFlash2ConfigJson(gpa: std.mem.Allocator, text: []const u8) bool {
++    const p = std.json.parseFromSlice(std.json.Value, gpa, text, .{}) catch return false;
++    defer p.deinit();
++    if (p.value != .object) return false;
++    const o = p.value.object;
++    if (o.get("dflash_config") != null) return true;
++    if (o.get("architecture")) |arch| {
++        if (arch == .string and std.mem.eql(u8, arch.string, "SemiARBlockCausalDFlash2")) return true;
++    }
++    return false;
++}
++
++fn jsonInt(o: std.json.ObjectMap, key: []const u8) ?i64 {
++    const v = o.get(key) orelse return null;
++    return switch (v) {
++        .integer => |i| i,
++        else => null,
++    };
++}
++
++fn jsonNum(o: std.json.ObjectMap, key: []const u8) ?f64 {
++    const v = o.get(key) orelse return null;
++    return switch (v) {
++        .integer => |i| @floatFromInt(i),
++        .float => |f| f,
++        else => null,
++    };
++}
++
++fn jsonIs(o: std.json.ObjectMap, key: []const u8, want: i64) bool {
++    const v = jsonInt(o, key) orelse return false;
++    return v == want;
++}
++
++fn jsonNear(o: std.json.ObjectMap, key: []const u8, want: f32) bool {
++    const v = jsonNum(o, key) orelse return false;
++    return @abs(v - want) <= 1e-6 * @abs(@as(f64, want));
++}
++
++/// Validate a DFlash2 or Semi-AR Block-Causal DFlash2 `config.json` payload.
++pub fn admitConfigJson(gpa: std.mem.Allocator, text: []const u8) !AdmitInfo {
++    const p = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
++    defer p.deinit();
++    if (p.value != .object) return error.UnsupportedDFlash2Config;
++    const o = p.value.object;
++
++    const is_semiar = if (o.get("architecture")) |arch|
++        arch == .string and std.mem.eql(u8, arch.string, "SemiARBlockCausalDFlash2")
++    else
++        false;
++
++    const dc: std.json.ObjectMap = if (o.get("dflash_config")) |dcv| blk: {
++        if (dcv != .object) return error.UnsupportedDFlash2Config;
++        break :blk dcv.object;
++    } else if (is_semiar) o else return error.UnsupportedDFlash2Config;
++
++    var bs: usize = 0;
++    var train_blocks: usize = 1;
++    if (is_semiar) {
++        const mbs = jsonInt(dc, "mini_block_size") orelse jsonInt(o, "mini_block_size") orelse return error.UnsupportedDFlash2Config;
++        if (mbs != mini_block) return error.UnsupportedDFlash2Config;
++        bs = mini_block;
++        const tb = jsonInt(dc, "train_num_blocks") orelse jsonInt(o, "train_num_blocks") orelse max_blocks_cap;
++        if (tb <= 0 or tb > max_blocks_cap) return error.UnsupportedDFlash2Config;
++        train_blocks = @intCast(tb);
++    } else {
++        const bs_raw = jsonInt(dc, "block_size") orelse return error.UnsupportedDFlash2Config;
++        if (bs_raw <= 0 or !b16.isSupportedBlockSize(@intCast(bs_raw))) return error.UnsupportedDFlash2Config;
++        bs = @intCast(bs_raw);
++    }
++
++    var ok = jsonIs(o, "hidden_size", hidden) and jsonIs(o, "num_hidden_layers", layers_n) and
++        jsonIs(o, "num_attention_heads", q_heads) and jsonIs(o, "num_key_value_heads", kv_heads) and
++        jsonIs(o, "head_dim", head_dim) and jsonIs(o, "intermediate_size", inter) and
++        jsonIs(o, "sliding_window", window) and jsonNear(o, "rms_norm_eps", eps) and
++        jsonIs(dc, "mask_token_id", mask_token) and jsonIs(dc, "selector_top_k", top) and
++        jsonIs(dc, "selector_rank", rank) and jsonIs(dc, "conv_kernel_size", 2) and
++        jsonIs(dc, "conv_group_size", group) and jsonNear(dc, "final_logit_softcapping", cap);
++
++    if (o.get("rope_parameters")) |rp| {
++        if (rp != .object or !jsonNear(rp.object, "rope_theta", theta)) ok = false;
++    } else if (o.get("rope_theta") != null and !jsonNear(o, "rope_theta", theta)) ok = false;
++
++    if (dc.get("selector_softcap_mode")) |m| {
++        if (m != .string or !std.mem.eql(u8, m.string, "after_correction")) ok = false;
++    }
++
++    if (dc.get("target_layer_ids")) |tv| {
++        if (tv != .array or tv.array.items.len != taps.len) {
++            ok = false;
++        } else for (tv.array.items, taps) |t, w| {
++            if (t != .integer or t.integer != w) ok = false;
++        }
++    } else ok = false;
++
++    if (!ok) return error.UnsupportedDFlash2Config;
++    return .{ .block_size = bs, .semiar = is_semiar, .train_num_blocks = train_blocks };
++}
++
++// ---------------------------------------------------------------------------
++// Exact CPU Reference Helpers (matching dflash.cu + tools/inkling2_semiar_dflash2.py)
++// ---------------------------------------------------------------------------
++
++/// Exact `CausalTokenInjector` formula matching `tools/inkling2_ar_warmstart.py` & `tf_ink2d_tok_inject`.
++pub fn tokInjectRef(
++    emb_mask: []const f32,
++    emb_tok: []const f32,
++    proj_tok: []const f32,
++    tok_gate: []const f32,
++    mask_gate: []const f32,
++    slot_t: usize,
++    skip_slot0: bool,
++    out: []f32,
++) void {
++    std.debug.assert(emb_mask.len == out.len and emb_tok.len == out.len and proj_tok.len == out.len);
++    std.debug.assert(tok_gate.len == out.len and mask_gate.len == out.len);
++    if (slot_t >= mini_block) {
++        @memcpy(out, emb_mask);
++        return;
++    }
++    if (skip_slot0 and slot_t == 0) {
++        @memcpy(out, emb_tok);
++        return;
++    }
++    for (out, emb_mask, emb_tok, proj_tok, tok_gate, mask_gate) |*o, em, et, pt, tg, mg| {
++        o.* = (1.0 - std.math.tanh(mg)) * em + std.math.tanh(tg) * (et + pt);
++    }
++}
++
++/// Exact RoPE position for row `j` in Pass `pass_idx`:
++/// - `pass_idx == 0` (`j in 0..7`, `D_0`): `anchor + j`
++/// - `pass_idx >= 1` (`j in 0..15`, `[C_{m-1}, D_m]`): `anchor + (pass_idx - 1) * 8 + j`
++pub fn semiarRopePos(anchor: i64, pass_idx: usize, j: usize) i64 {
++    if (pass_idx == 0) return anchor + @as(i64, @intCast(j));
++    return anchor + @as(i64, @intCast((pass_idx - 1) * mini_block + j));
++}
++
++/// Exact block-causal attention visibility predicate matching `tf_ink2d_attn_part_semiar` and
++/// `SemiARBlockCausalLayer.forward_block_pass` (`tools/inkling2_semiar_dflash2.py`):
++/// - `key_idx` indexes `[ctx (0..n_ctx), past_commit (0..past_commit), cur (0..16)]`
++///   where `cur[0..8]` is `C_{m-1}` and `cur[8..16]` is `D_m`.
++pub fn semiarCanAttend(
++    anchor: i64,
++    from: i64,
++    pass_idx: usize,
++    q_j: usize,
++    key_idx: usize,
++    n_ctx: usize,
++    lo0: i64,
++    win: i64,
++) bool {
++    const past_commit: usize = if (pass_idx == 0) 0 else (pass_idx - 1) * mini_block;
++    const p_j = semiarRopePos(anchor, pass_idx, q_j);
++    const lo_j = @max(@as(i64, 0), @max(from, p_j - (win - 1)));
++    if (key_idx < n_ctx) {
++        const k_pos = lo0 + @as(i64, @intCast(key_idx));
++        return k_pos >= lo_j and k_pos < anchor;
++    }
++    if (key_idx < n_ctx + past_commit) {
++        const k_pos = anchor + @as(i64, @intCast(key_idx - n_ctx));
++        return (p_j - k_pos) < win;
++    }
++    const cur_k = key_idx - n_ctx - past_commit;
++    if (pass_idx == 0) return cur_k < mini_block;
++    if (q_j < mini_block and cur_k >= mini_block) return false; // C_{m-1} MUST NOT attend to D_m
++    return cur_k < 2 * mini_block;
++}
++
++/// Exact 2-tap causal dynamic conv with boundary carry matching `tf_ink2d_conv_carry` and `_apply_conv_side_causal`.
++pub fn convCarryRef(
++    z: []const f32, // [S * C]
++    dyn0: []const f32, // [S * groups] tap-0 dynamic delta
++    dyn1: []const f32, // [S * groups] tap-1 dynamic delta
++    base0: []const f32, // [C]
++    base1: []const f32, // [C]
++    carry_in: ?[]const f32, // optional [C]
++    carry_out: ?[]f32, // optional [C], receives row 7 (`C_{m-1}[7]`)
++    C: usize,
++    grp: usize,
++    S: usize,
++    out: []f32, // [S * C]
++) void {
++    const groups = C / grp;
++    for (0..S) |t| {
++        if (t == mini_block - 1) if (carry_out) |co| {
++            @memcpy(co[0..C], z[t * C ..][0..C]);
++        };
++        for (0..C) |c| {
++            const g = c / grp;
++            var y = (base0[c] + dyn0[t * groups + g]) * z[t * C + c];
++            if (t > 0) {
++                y += (base1[c] + dyn1[t * groups + g]) * z[(t - 1) * C + c];
++            } else if (carry_in) |ci| {
++                y += (base1[c] + dyn1[t * groups + g]) * ci[c];
++            }
++            out[t * C + c] = y;
++        }
++    }
++}
++
++test "Semi-AR config admission: accepts SemiARBlockCausalDFlash2, preserves b8/b16, rejects invalid" {
++    const t = std.testing;
++    const semiar_cfg =
++        \\{
++        \\  "architecture": "SemiARBlockCausalDFlash2",
++        \\  "hidden_size": 2304,
++        \\  "intermediate_size": 6912,
++        \\  "num_hidden_layers": 5,
++        \\  "num_attention_heads": 32,
++        \\  "num_key_value_heads": 8,
++        \\  "head_dim": 128,
++        \\  "sliding_window": 2048,
++        \\  "rms_norm_eps": 1e-06,
++        \\  "rope_theta": 10000.0,
++        \\  "vocab_size": 201024,
++        \\  "unpadded_vocab_size": 200058,
++        \\  "mask_token_id": 200056,
++        \\  "conv_kernel_size": 2,
++        \\  "conv_group_size": 16,
++        \\  "selector_rank": 256,
++        \\  "selector_top_k": 16,
++        \\  "final_logit_softcapping": 30.0,
++        \\  "selector_softcap_mode": "after_correction",
++        \\  "target_layer_ids": [5, 23, 41, 48],
++        \\  "mini_block_size": 8,
++        \\  "train_num_blocks": 3
++        \\}
++    ;
++    try t.expect(isDFlash2ConfigJson(t.allocator, semiar_cfg));
++    const info = try admitConfigJson(t.allocator, semiar_cfg);
++    try t.expect(info.semiar);
++    try t.expectEqual(@as(usize, 8), info.block_size);
++    try t.expectEqual(@as(usize, 3), info.train_num_blocks);
++
++    const std_b16_cfg =
++        \\{
++        \\  "hidden_size": 2304,
++        \\  "intermediate_size": 6912,
++        \\  "num_hidden_layers": 5,
++        \\  "num_attention_heads": 32,
++        \\  "num_key_value_heads": 8,
++        \\  "head_dim": 128,
++        \\  "sliding_window": 2048,
++        \\  "rms_norm_eps": 1e-06,
++        \\  "rope_theta": 10000.0,
++        \\  "dflash_config": {
++        \\    "block_size": 16,
++        \\    "mask_token_id": 200056,
++        \\    "conv_kernel_size": 2,
++        \\    "conv_group_size": 16,
++        \\    "selector_rank": 256,
++        \\    "selector_top_k": 16,
++        \\    "final_logit_softcapping": 30.0,
++        \\    "selector_softcap_mode": "after_correction",
++        \\    "target_layer_ids": [5, 23, 41, 48]
++        \\  }
++        \\}
++    ;
++    try t.expect(isDFlash2ConfigJson(t.allocator, std_b16_cfg));
++    const b16_info = try admitConfigJson(t.allocator, std_b16_cfg);
++    try t.expect(!b16_info.semiar);
++    try t.expectEqual(@as(usize, 16), b16_info.block_size);
++    try t.expectEqual(@as(usize, 1), b16_info.train_num_blocks);
++
++    const bad_semiar =
++        \\{
++        \\  "architecture": "SemiARBlockCausalDFlash2",
++        \\  "hidden_size": 2304, "intermediate_size": 6912, "num_hidden_layers": 5,
++        \\  "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
++        \\  "sliding_window": 2048, "rms_norm_eps": 1e-06, "rope_theta": 10000.0,
++        \\  "mask_token_id": 200056, "conv_kernel_size": 2, "conv_group_size": 16,
++        \\  "selector_rank": 256, "selector_top_k": 16, "final_logit_softcapping": 30.0,
++        \\  "target_layer_ids": [5, 23, 41, 48], "mini_block_size": 4, "train_num_blocks": 3
++        \\}
++    ;
++    try t.expectError(error.UnsupportedDFlash2Config, admitConfigJson(t.allocator, bad_semiar));
++    try t.expect(!isDFlash2ConfigJson(t.allocator, "{\"model_type\": \"inkling2_loop\"}"));
++}
++
++test "Semi-AR policy: adaptive tau1/tau2 stopping, c>4 step-down, scratch sizing, and 24-row FineLanding" {
++    const t = std.testing;
++    try t.expectEqual(@as(usize, 3), try resolveMaxBlocks(3, null));
++    try t.expectEqual(@as(usize, 2), try resolveMaxBlocks(3, "2"));
++    try t.expectEqual(@as(usize, 1), try resolveMaxBlocks(3, "1"));
++    try t.expectError(error.UnsupportedDFlash2Config, resolveMaxBlocks(3, "4"));
++    try t.expectError(error.UnsupportedDFlash2Config, resolveMaxBlocks(3, "0"));
++
++    const p: Policy = .{
++        .max_blocks = 3,
++        .max_streams = resolveMaxStreams(3, 16, null),
++        .high_c_blocks = resolveHighCBlocks(3, null),
++        .tau1 = resolveTau(default_tau1, null),
++        .tau2 = resolveTau(default_tau2, null),
++    };
++    try t.expectEqual(@as(u32, 23), p.depthCap());
++    try t.expectEqual(@as(u32, 7), p.adaptiveCap());
++    try t.expectEqual(@as(usize, 128), p.maxScratchRows(16)); // 4*16 <= 16*8 = 128 (0 extra rows!)
++    try t.expectEqual(@as(usize, 3), p.effectiveMaxBlocks(1, 23));
++    try t.expectEqual(@as(usize, 3), p.effectiveMaxBlocks(4, 23));
++    try t.expectEqual(@as(usize, 2), p.effectiveMaxBlocks(1, 15));
++    try t.expectEqual(@as(usize, 1), p.effectiveMaxBlocks(1, 7));
++    try t.expectEqual(@as(usize, 1), p.effectiveMaxBlocks(5, 23)); // c > 4 steps down to 1x8!
++    try t.expectEqual(@as(usize, 1), p.effectiveMaxBlocks(8, 23));
++
++    // Adaptive thresholds: Pass 0 -> Pass 1 -> Pass 2
++    const hi_b0 = [_]f32{ 0.96, 0.96, 0.96, 0.96, 0.96, 0.96, 0.96 }; // prod ~= 0.751
++    const lo_b0 = [_]f32{ 0.90, 0.85, 0.80, 0.85, 0.90, 0.90, 0.90 }; // prod ~= 0.379 < 0.50
++    const hi_b1 = [_]f32{ 0.97, 0.97, 0.97, 0.97, 0.97, 0.97, 0.97, 0.97 }; // prod_b1 ~= 0.751 * 0.784 = 0.589 >= 0.50
++    const lo_b1 = [_]f32{ 0.92, 0.92, 0.92, 0.92, 0.92, 0.92, 0.92, 0.92 }; // prod_b1 ~= 0.751 * 0.513 = 0.385 < 0.50
++    const nan_b0 = [_]f32{ 0.99, std.math.nan(f32), 0.99, 0.99, 0.99, 0.99, 0.99 };
++
++    try t.expect(shouldContinuePass1(3, 23, &hi_b0, 0.50));
++    try t.expect(!shouldContinuePass1(3, 23, &lo_b0, 0.50));
++    try t.expect(!shouldContinuePass1(3, 23, &nan_b0, 0.0)); // NaN -> prod=0, wait: 0 >= 0 is true only if finite; check 0.01
++    try t.expect(!shouldContinuePass1(3, 23, &nan_b0, 0.01));
++    try t.expect(!shouldContinuePass1(1, 23, &hi_b0, 0.50));
++    try t.expect(!shouldContinuePass1(3, 7, &hi_b0, 0.50));
++
++    try t.expect(shouldContinuePass2(3, 23, &hi_b0, &hi_b1, 0.50));
++    try t.expect(!shouldContinuePass2(3, 23, &hi_b0, &lo_b1, 0.50));
++    try t.expect(!shouldContinuePass2(2, 23, &hi_b0, &hi_b1, 0.50));
++    try t.expect(!shouldContinuePass2(3, 15, &hi_b0, &hi_b1, 0.50));
++
++    // FineLanding 23-draft cumulative probability stays high on p=0.995 streaks
++    var fl: b16.FineLanding = .{};
++    const own_hi = @log(@as(f64, 0.995));
++    for (0..100) |i| fl.observe(false, own_hi, i < 99);
++    var cum: f64 = 1.0;
++    for (0..max_total_depth) |_| cum *= fl.chance(false, own_hi);
++    try t.expect(cum > 0.65);
++    try t.expect(b16.useFineLandingForBlock(true, max_total_block));
++    try t.expect(!b16.useFineLandingForBlock(true, mini_block));
++}
++
++test "Semi-AR CPU reference: CausalTokenInjector, block-causal mask, RoPE positions, and conv-carry" {
++    const t = std.testing;
++    // 1. CausalTokenInjector zero-init identity & nonzero residual math + skip_slot0
++    const em = [_]f32{ 1.0, -2.0, 0.5, 3.0 };
++    const et = [_]f32{ 2.0, 4.0, -1.0, 0.5 };
++    const pt = [_]f32{ 0.5, -1.0, 2.0, 1.5 };
++    const z_gate = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
++    const tg = [_]f32{ 0.5, -0.25, 0.1, 0.0 };
++    const mg = [_]f32{ 0.2, 0.0, -0.3, 0.5 };
++    var out: [4]f32 = undefined;
++
++    // Zero-init -> exact emb_mask for committed slots 1..7 and draft slots 8..15
++    tokInjectRef(&em, &et, &pt, &z_gate, &z_gate, 3, true, &out);
++    for (em, out) |a, b| try t.expectApproxEqAbs(a, b, 1e-6);
++    // Slot 0 with skip_slot0=true (Pass 1, C_0[0]) -> raw emb(x_a) even with nonzero gates!
++    tokInjectRef(&em, &et, &pt, &tg, &mg, 0, true, &out);
++    for (et, out) |a, b| try t.expectApproxEqAbs(a, b, 1e-6);
++    // Slot 0 with skip_slot0=false (Pass 2, C_1[0]) -> injected!
++    tokInjectRef(&em, &et, &pt, &tg, &mg, 0, false, &out);
++    for (0..4) |i| {
++        const want = (1.0 - std.math.tanh(mg[i])) * em[i] + std.math.tanh(tg[i]) * (et[i] + pt[i]);
++        try t.expectApproxEqAbs(want, out[i], 1e-6);
++    }
++    // Draft slot 8 (D_m[0]) -> always raw emb_mask!
++    tokInjectRef(&em, &et, &pt, &tg, &mg, 8, false, &out);
++    for (em, out) |a, b| try t.expectApproxEqAbs(a, b, 1e-6);
++
++    // 2. RoPE positions & block-causal attention mask (zero future leakage + sliding window)
++    const anchor: i64 = 2050;
++    const win: i64 = 2048;
++    // Pass 1 (C_0 at 2050..2057, D_1 at 2058..2065): p0=2050, lo0=3, n_ctx=2047, past_commit=0
++    try t.expectEqual(@as(i64, 2050), semiarRopePos(anchor, 1, 0));
++    try t.expectEqual(@as(i64, 2057), semiarRopePos(anchor, 1, 7));
++    try t.expectEqual(@as(i64, 2058), semiarRopePos(anchor, 1, 8));
++    try t.expectEqual(@as(i64, 2065), semiarRopePos(anchor, 1, 15));
++    // C_0[7] attends to C_0[0..7] and NOT D_1[8..15]
++    try t.expect(semiarCanAttend(anchor, 0, 1, 7, 2047 + 0, 2047, 3, win));
++    try t.expect(semiarCanAttend(anchor, 0, 1, 7, 2047 + 7, 2047, 3, win));
++    try t.expect(!semiarCanAttend(anchor, 0, 1, 7, 2047 + 8, 2047, 3, win));
++    try t.expect(!semiarCanAttend(anchor, 0, 1, 0, 2047 + 15, 2047, 3, win));
++    // D_1[8] attends to C_0[0..7] AND bidir D_1[8..15]
++    try t.expect(semiarCanAttend(anchor, 0, 1, 8, 2047 + 0, 2047, 3, win));
++    try t.expect(semiarCanAttend(anchor, 0, 1, 8, 2047 + 15, 2047, 3, win));
++    // Sliding window eviction: D_1[15] at pos 2065 has lo_j = 2065 - 2047 = 18; ctx pos 17 (key_idx=14) evicted, pos 18 (key_idx=15) visible!
++    try t.expect(!semiarCanAttend(anchor, 0, 1, 15, 14, 2047, 3, win));
++    try t.expect(semiarCanAttend(anchor, 0, 1, 15, 15, 2047, 3, win));
++
++    // Pass 2 (C_1 at 2058..2065, D_2 at 2066..2073): p0=2058, lo0=11, n_ctx=2039, past_commit=8 (C_0)
++    try t.expectEqual(@as(i64, 2058), semiarRopePos(anchor, 2, 0));
++    try t.expectEqual(@as(i64, 2066), semiarRopePos(anchor, 2, 8));
++    try t.expectEqual(@as(i64, 2073), semiarRopePos(anchor, 2, 15));
++    // C_1[0] sees C_0 (past_commit), C_1 (0..7), and NOT D_2 (8..15)
++    try t.expect(semiarCanAttend(anchor, 0, 2, 0, 2039 + 0, 2039, 11, win)); // C_0[0]
++    try t.expect(semiarCanAttend(anchor, 0, 2, 0, 2039 + 8 + 7, 2039, 11, win)); // C_1[7]
++    try t.expect(!semiarCanAttend(anchor, 0, 2, 0, 2039 + 8 + 8, 2039, 11, win)); // D_2[0] masked!
++    // D_2[8] sees C_0, C_1, and D_2
++    try t.expect(semiarCanAttend(anchor, 0, 2, 8, 2039 + 0, 2039, 11, win));
++    try t.expect(semiarCanAttend(anchor, 0, 2, 8, 2039 + 8 + 15, 2039, 11, win));
++
++    // 3. 2-tap causal conv carry across Pass 1 -> Pass 2 matches continuous 24-row causal conv!
++    const C: usize = 4;
++    const grp: usize = 2;
++    const base0 = [_]f32{ 0.7, 0.8, 0.9, 1.0 };
++    const base1 = [_]f32{ 0.3, -0.2, 0.4, 0.1 };
++    var z_full: [24 * C]f32 = undefined;
++    var d0_full: [24 * 2]f32 = undefined;
++    var d1_full: [24 * 2]f32 = undefined;
++    for (&z_full, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.25;
++    for (&d0_full, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 5)) - 2)) * 0.05;
++    for (&d1_full, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) * 0.04;
++
++    var out_full: [24 * C]f32 = undefined;
++    convCarryRef(&z_full, &d0_full, &d1_full, &base0, &base1, null, null, C, grp, 24, &out_full);
++
++    // Incremental Pass 1 on rows 0..16 saves row 7 into carry, then Pass 2 on rows 8..24 reads carry!
++    var carry: [C]f32 = undefined;
++    var out_p1: [16 * C]f32 = undefined;
++    var out_p2: [16 * C]f32 = undefined;
++    convCarryRef(z_full[0 .. 16 * C], d0_full[0 .. 16 * 2], d1_full[0 .. 16 * 2], &base0, &base1, null, &carry, C, grp, 16, &out_p1);
++    convCarryRef(z_full[8 * C .. 24 * C], d0_full[8 * 2 .. 24 * 2], d1_full[8 * 2 .. 24 * 2], &base0, &base1, &carry, null, C, grp, 16, &out_p2);
++
++    // Every single row 0..15 of Pass 1 and 8..23 of Pass 2 matches the continuous 24-row conv bit-for-bit!
++    for (0..16 * C) |i| try t.expectApproxEqAbs(out_full[i], out_p1[i], 1e-6);
++    for (0..16 * C) |i| try t.expectApproxEqAbs(out_full[8 * C + i], out_p2[i], 1e-6);
++    // And verify state size stays strictly < 0.50 MB/lane
++    try t.expect(state_bytes <= 512 * 1024);
++}
++
++test "Semi-AR block verification cannot price an unrevealed draw using pass 1" {
++    const t = std.testing;
++    const p0 = [_]f32{ 0.55, 0.9999, 0.9999, 0.9999, 0.9999, 0.9999, 0.9999 };
++    var fl: b16.FineLanding = .{};
++    const first = @log(@as(f64, p0[0]));
++    for (0..8) |_| fl.observe(true, first, false);
++    try t.expectApproxEqAbs(@as(f64, 0.11), fl.chance(true, first), 1e-7);
++    try t.expect(shouldContinuePass1(2, holdDepth(15, 15, false), &p0, default_tau1));
++    const held = holdDepth(15, 15, true);
++    try t.expectEqual(@as(u32, 7), held);
++    try t.expect(!shouldContinuePass1(2, held, &p0, default_tau1));
++    try t.expectEqual(@as(u32, 3), holdDepth(3, 15, true));
++
++    // Startup V2 prices plus 8 ms. With a uniform proposal, either half of the first
++    // draw's support can induce the next eight scores. Only the old budget sees them.
++    const ms = [_]f64{ 24, 32, 34.2, 38.3, 42.3, 45.3, 48.1, 50.8, 52.4, 55.6, 57.55, 59.5, 62.3, 65.1, 67.9, 70.7 };
++    for ([_]f32{ 0.9999, 0.0625 }, [_]usize{ 15, 0 }) |p1, old| {
++        var best: usize = 0;
++        var rate: f64 = 1.0 / (ms[0] + 8);
++        var expected: f64 = 1;
++        var run: f64 = 1;
++        for (1..ms.len) |i| {
++            const p = if (i <= p0.len) p0[i - 1] else p1;
++            run *= fl.chance(true, @log(@as(f64, p)));
++            expected += run;
++            const next = expected / (ms[i] + 8);
++            if (next > rate) {
++                best = i;
++                rate = next;
++            }
++            if (i == held) try t.expectEqual(@as(usize, 0), best);
++        }
++        try t.expectEqual(old, best);
++    }
++}
++
++test "Semi-AR 24-row FineLanding DP: high-confidence 3x8 keeps deep rows while uncertain 1x8 prunes short" {
++    const t = std.testing;
++    // Measured GB10 verify curve (shared_costs_v2 / lone_costs) through 24 rows (1..24)
++    const verify_ms = [_]f64{
++        23.3, 29.9, 35.6, 38.4, 42.6, 46.1, 48.5, 51.2,
++        53.4, 55.6, 57.6, 59.5, 62.3, 65.1, 67.9, 70.7,
++        72.9, 75.1, 77.2, 79.4, 81.3, 83.2, 85.1, 87.0,
++    };
++    var fl: b16.FineLanding = .{};
++    const own_hi = @log(@as(f64, 0.99));
++    const own_lo = @log(@as(f64, 0.70));
++    for (0..200) |i| {
++        fl.observe(false, own_hi, i < 197); // ~98.5% empirical hit rate
++        fl.observe(false, own_lo, i < 130); // ~65.0% empirical hit rate
++    }
++    const pickBest = struct {
++        fn run(fl_tbl: *const b16.FineLanding, probs: []const f32, vms: []const f64, draft_ms: f64) usize {
++            var best_k: usize = 0;
++            var best_rate: f64 = 1.0 / (vms[0] + draft_ms);
++            var cum: f64 = 1.0;
++            var exp_tok: f64 = 1.0;
++            for (probs, 0..) |p, idx| {
++                const own = @log(@min(@as(f64, p), 1.0));
++                cum *= fl_tbl.chance(false, own);
++                exp_tok += cum;
++                const r = exp_tok / (vms[idx + 1] + draft_ms);
++                if (r > best_rate) {
++                    best_rate = r;
++                    best_k = idx + 1;
++                }
++            }
++            return best_k;
++        }
++    }.run;
++
++    // High-confidence 3x8 streak (23 drafts at p=0.99): DP extends well past b16 (k* >= 20, up to 23)!
++    var hi_23: [max_total_depth]f32 = @splat(0.99);
++    const k_hi = pickBest(&fl, &hi_23, &verify_ms, 9.5);
++    try t.expect(k_hi >= 20 and k_hi <= max_total_depth);
++
++    // Uncertain 1x8 round (7 drafts at p=0.70): stops at Pass 0 and DP prunes to k* <= 4!
++    var lo_7: [mini_block - 1]f32 = @splat(0.70);
++    try t.expect(!shouldContinuePass1(3, 23, &lo_7, default_tau1));
++    const k_lo = pickBest(&fl, &lo_7, &verify_ms, 3.1);
++    try t.expect(k_lo >= 1 and k_lo <= 5);
++}
++
++test "semiar policy: max_streams=0 unlimited sizes scratch and commit streams for full max_batch" {
++    const t = std.testing;
++    const unlim: Policy = .{ .max_blocks = 3, .max_streams = 0, .high_c_blocks = 1 };
++    try t.expectEqual(@as(usize, 3), unlim.effectiveMaxBlocks(8, 23));
++    try t.expectEqual(@as(usize, 8), unlim.maxCommitStreams(8));
++    try t.expectEqual(@as(usize, 128), unlim.maxScratchRows(8));
++    try t.expectEqual(@as(u32, 0), unlim.adaptiveCap());
++}
+diff --git a/zig/src/families/inkling2/mini_native.zig b/zig/src/families/inkling2/mini_native.zig
+index a0fcce41d..185aff988 100644
+--- a/zig/src/families/inkling2/mini_native.zig
++++ b/zig/src/families/inkling2/mini_native.zig
+@@ -133,10 +133,12 @@ pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []con
+         own.m.drafter_window = dflash.window;
+         try own.b.attachDFlash(d);
+         const ch_label = if (!d.chances) "off" else if (d.chances_shared) "all streams" else "lone streams";
+-        if (d.block_cap == dflash.max_block) {
+-            std.log.info("Inkling 2 Mini DFlash2: adaptive {d}/{d} drafts a block (b16 <= {d} streams, fine_cal={}, vcap={}, bv={s}, suffix={s}[min={d},max={d},wide_min={d},wide_c<={d},splice={d}]) from {s} (Apache-2.0), {s} head, chances {s}, {d:.2} GB fixed, {d:.2} MB a stream", .{ d.depthCap(), dflash.depth, d.b16_max_streams, d.fine_landing_on, d.vcap, if (@import("mini_bv.zig").on()) "on" else "off", if (d.suffix_cfg.enabled) "on" else "off", d.suffix_cfg.min_match, d.suffix_cfg.max_draft, d.suffix_cfg.wide_min_match, d.suffix_cfg.wide_max_streams, d.suffix_cfg.splice_min, dir, if (d.head) |h| (if (h.mode == .fp4) "nvfp4" else "fp8") else "bf16", ch_label, @as(f64, @floatFromInt(d.fixedBytes())) / 1e9, @as(f64, @floatFromInt(dflash.laneBytes())) / 1e6 });
++        if (d.semiar) {
++            std.log.info("Inkling 2 Mini DFlash2 Semi-AR: adaptive 1x8..{d}x8 ({d} max drafts, <= {d} streams, high_c={d}x8, tau1={d:.2}, tau2={d:.2}, fine_cal={}, vcap={}, bv={s}, suffix={s}[min={d},max={d},wide_min={d},wide_c<={d},splice={d}]) from {s}, {s} head, chances {s}, {d:.2} GB fixed, {d:.2} MB a stream", .{ d.semiar_policy.max_blocks, d.depthCap(), d.semiar_policy.max_streams, d.semiar_policy.high_c_blocks, d.semiar_policy.tau1, d.semiar_policy.tau2, d.fine_landing_on, d.vcap, if (@import("mini_bv.zig").on()) "on" else "off", if (d.suffix_cfg.enabled) "on" else "off", d.suffix_cfg.min_match, d.suffix_cfg.max_draft, d.suffix_cfg.wide_min_match, d.suffix_cfg.wide_max_streams, d.suffix_cfg.splice_min, dir, if (d.head) |h| (if (h.mode == .fp4) "nvfp4" else "fp8") else "bf16", ch_label, @as(f64, @floatFromInt(d.fixedBytes())) / 1e9, @as(f64, @floatFromInt(d.streamBytes())) / 1e6 });
++        } else if (d.block_cap == dflash.max_block) {
++            std.log.info("Inkling 2 Mini DFlash2: adaptive {d}/{d} drafts a block (b16 <= {d} streams, fine_cal={}, vcap={}, bv={s}, suffix={s}[min={d},max={d},wide_min={d},wide_c<={d},splice={d}]) from {s} (Apache-2.0), {s} head, chances {s}, {d:.2} GB fixed, {d:.2} MB a stream", .{ d.depthCap(), dflash.depth, d.b16_max_streams, d.fine_landing_on, d.vcap, if (@import("mini_bv.zig").on()) "on" else "off", if (d.suffix_cfg.enabled) "on" else "off", d.suffix_cfg.min_match, d.suffix_cfg.max_draft, d.suffix_cfg.wide_min_match, d.suffix_cfg.wide_max_streams, d.suffix_cfg.splice_min, dir, if (d.head) |h| (if (h.mode == .fp4) "nvfp4" else "fp8") else "bf16", ch_label, @as(f64, @floatFromInt(d.fixedBytes())) / 1e9, @as(f64, @floatFromInt(d.streamBytes())) / 1e6 });
+         } else {
+-            std.log.info("Inkling 2 Mini DFlash2: {d} drafts a block (suffix={s}[min={d},max={d},wide_min={d},wide_c<={d},splice={d}]) from {s} (Apache-2.0), {s} head, chances {s}, block verification {s}, {d:.2} GB fixed, {d:.2} MB a stream", .{ d.depthCap(), if (d.suffix_cfg.enabled) "on" else "off", d.suffix_cfg.min_match, d.suffix_cfg.max_draft, d.suffix_cfg.wide_min_match, d.suffix_cfg.wide_max_streams, d.suffix_cfg.splice_min, dir, if (d.head) |h| (if (h.mode == .fp4) "nvfp4" else "fp8") else "bf16", ch_label, if (@import("mini_bv.zig").on()) "on" else "off", @as(f64, @floatFromInt(d.fixedBytes())) / 1e9, @as(f64, @floatFromInt(dflash.laneBytes())) / 1e6 });
++            std.log.info("Inkling 2 Mini DFlash2: {d} drafts a block (suffix={s}[min={d},max={d},wide_min={d},wide_c<={d},splice={d}]) from {s} (Apache-2.0), {s} head, chances {s}, block verification {s}, {d:.2} GB fixed, {d:.2} MB a stream", .{ d.depthCap(), if (d.suffix_cfg.enabled) "on" else "off", d.suffix_cfg.min_match, d.suffix_cfg.max_draft, d.suffix_cfg.wide_min_match, d.suffix_cfg.wide_max_streams, d.suffix_cfg.splice_min, dir, if (d.head) |h| (if (h.mode == .fp4) "nvfp4" else "fp8") else "bf16", ch_label, if (@import("mini_bv.zig").on()) "on" else "off", @as(f64, @floatFromInt(d.fixedBytes())) / 1e9, @as(f64, @floatFromInt(d.streamBytes())) / 1e6 });
+         }
+         return .{ .drafter = d.drafter(), .ctx = d, .close = closeDFlash, .reserve = reserveDFlash };
+     }
+diff --git a/zig/tests/inkling2_dflash_top.py b/zig/tests/inkling2_dflash_top.py
+new file mode 100644
+index 000000000..f23f4d1ad
+--- /dev/null
++++ b/zig/tests/inkling2_dflash_top.py
+@@ -0,0 +1,212 @@
++"""CPU proof of the DFlash2 selector, context-ring and ownership invariants (python3, z3-solver)."""
++import struct
++from functools import reduce
++from z3 import (And, BitVec, BitVecVal, Bool, BoolVal, Bools, FP, FPVal, Float32, If, Implies, Int, IntVal, Ints, Not, Or, RNE,
++                Reals, Solver, UGE, ULT, fpAdd, fpGEQ, fpGT, fpLEQ, fpMul, fpSub, sat, unsat)
++
++
++def exclude(fault):
++    s = Solver()
++    s.add(fault)
++    assert s.check() == unsat, s.model()
++
++
++def exhibit(fault):
++    s = Solver()
++    s.add(fault)
++    assert s.check() == sat, 'the fault this check removes no longer occurs'
++
++
++def Max(*xs):
++    return reduce(lambda x, y: If(x >= y, x, y), xs)
++
++
++# bf16Ord maps both infinities and all NaNs to zero, below every finite key.
++b = BitVec('bf16', 16)
++zero = BitVecVal(0, 16)
++key = If(UGE(b & 0x7fff, 0x7f80), zero,
++         If(b == 0x8000, BitVecVal(0x8000, 16), If(b < 0, ~b, b | 0x8000)))
++exclude((key == zero) != ((b & 0x7f80) == 0x7f80))
++
++# After normalization, the column breaks even -inf ties. Compare two arbitrary
++# candidates among 16 distinct columns. Every other candidate beating the first
++# also beats the second, so their ranks differ by at least one, in either order.
++a, c, k, i, j, l = Ints('a c k i j l')
++
++
++def ahead(x, u, y, v):
++    return Or(x > y, And(x == y, u < v))
++
++
++for row in (And(a == 0, c == 0, k == 0), Or(a == 0, c == 0, k == 0), True):
++    exclude(And(row, i != j, Not(Or(ahead(a, i, c, j), ahead(c, j, a, i)))))
++    exclude(And(row, ahead(a, i, c, j), ahead(k, l, a, i), Not(ahead(k, l, c, j))))
++
++# Any lane can veto the whole row. Model the other 15 lanes by their invalid count.
++# Hot ids are checked against the vocabulary by the loader. No vetoed id may feed
++# either gather or become the next predecessor, even in a short last chunk.
++cols, vocab, idx, mapped, prev, others = Ints('cols vocab idx mapped prev others')
++limits = And(cols > 0, cols <= vocab, vocab <= 64 * 4096, others >= 0, others < 16,
++             prev >= 0, prev < vocab, mapped >= 0, mapped < vocab)
++invalid = Or(idx < 0, idx >= cols, key == zero, others > 0)
++for target in (idx, mapped):
++    token = If(invalid, -1, target)
++    successor = token >= 0
++    following = If(successor, token, prev)
++    exclude(And(limits, Or(And(Not(invalid), Or(idx < 0, idx >= cols)),
++                           And(successor, Or(token >= vocab, idx == 0x7fffffff)),
++                           following < 0, following >= vocab,
++                           And(Or(others > 0, Not(ULT(b & 0x7fff, 0x7f80))), successor))))
++print('DFlash2 finite order, all-NaN and mixed rows, hot and codebook gathers: UNSAT')
++
++# The sampled pick against the law it exports (float32). Two candidates of a row tie in the law when their centered
++# scores (a_c - hi) * T are one float e, and expf gives both the same mass. The pick is the Gumbel argmax, so the
++# larger noise must win. Centered, e + g stays below 128 (e >= -87 keeps mass; race_u's noise lies in [-3, 17]),
++# where float32 spacing is 2^-17: noises 2^-15 apart cannot round together.
++rne, wide = RNE(), Float32()
++eps, none = FPVal(2.0 ** -15, wide), FPVal(0.0, wide)
++g0, g1 = FP('g0', wide), FP('g1', wide)
++noise = And(fpGEQ(g0, FPVal(-3.0, wide)), fpLEQ(g0, FPVal(17.0, wide)),
++            fpGEQ(g1, FPVal(-3.0, wide)), fpLEQ(g1, FPVal(17.0, wide)))
++apart = lambda x, y: fpGEQ(fpSub(rne, x, y), eps)
++for e in (0.0, -2.0 ** -10, -1.0, -50.0, -87.0):
++    low, high = fpAdd(rne, FPVal(e, wide), g0), fpAdd(rne, FPVal(e, wide), g1)
++    exclude(And(noise, apart(g1, g0), Not(fpGT(high, low))))  # the noise favours 1 and 0 is picked
++    exclude(And(noise, apart(g0, g1), fpGT(high, low)))       # the noise favours 0 and 1 is picked
++# Before, the pick raced a_c * T + g with nothing centered while the law stayed centered: at T = 1e6 two capped
++# scores of 30 race at 3e7, spacing 2, and a whole interval of unequal noises rounds to a tie, which goes first.
++score, race = FP('score', wide), FP('race', wide)
++tied = And(score == FPVal(30.0, wide), race == fpMul(rne, score, FPVal(1e6, wide)), noise,
++           apart(g1, g0), fpLEQ(fpSub(rne, g1, g0), FPVal(1.0, wide)))
++exhibit(And(tied, Not(fpGT(fpAdd(rne, race, g1), fpAdd(rne, race, g0)))))
++# The tie that showed it: ids 100 then 101, equal top scores of 300 (both capped to 30), T = 1e-6, keyed uniforms
++# 0.17065910 and 0.39228949. With a two-token target at p = q, block verification takes any first draft with
++# weight min(p / q, 1) = 1, so the reply's first token is the pick.
++round32 = lambda x: struct.unpack('f', struct.pack('f', x))[0]
++witness = And(tied, g0 == FPVal(round32(-0.56989831), wide), g1 == FPVal(round32(0.06640138), wide))
++exclude(And(witness, fpGT(fpAdd(rne, race, g1), fpAdd(rne, race, g0))))  # before: 100 every time
++exclude(And(witness, Not(fpGT(g1, g0))))  # after: 101 here; over the noise, each with probability 1 / 2
++p, q = Reals('p q')
++exclude(And(p == q, p > 0, p / q != 1))
++print('DFlash2 selectors: a tie in the exported law follows the noise (before: SAT at T = 1e-6; after: UNSAT)')
++
++# A valid row of 16 finite head logits with one poisoned successor correction: an adjusted score is not finite.
++# After the score barrier each selector reports the step like an invalid row (token -1, chance 0, predecessor
++# kept, no law exported), and the host refuses the walk, also from a low-sync header, before any verification.
++nonfinite = [Bool(f'nonfinite{c}') for c in range(16)]
++valid_row, verify_block = Bool('valid_row'), Bool('verify_block')
++token, previous = Ints('token previous')
++any_bad = Or(nonfinite)
++finite_head = And(valid_row, 0 <= token, token < vocab, 0 <= previous, previous < vocab)
++
++
++def step(guarded):
++    refused = And(guarded, valid_row, any_bad)
++    emitted = And(valid_row, Not(refused))
++    # zt sums a NaN term: every exported probability, and the chance, is NaN
++    return If(emitted, token, -1), And(emitted, any_bad), If(emitted, token, previous)
++
++
++def served(word, law_nan, checks_law):
++    # the host reads the walk (a low-sync header carries the same words): tokens in range, and a law with mass
++    return And(0 <= word, word < vocab, If(checks_law, Not(law_nan), BoolVal(True)))
++
++
++word, law_nan, following = step(False)  # before: nothing after the score barrier
++exhibit(And(finite_head, any_bad, served(word, law_nan, False)))  # a finite winner leaves under an all-NaN law
++exhibit(And(finite_head, any_bad, verify_block, law_nan, served(word, law_nan, False)))
++word, law_nan, following = step(True)
++for block in (False, True):
++    exclude(And(finite_head, any_bad, served(word, law_nan, block)))
++exclude(And(finite_head, any_bad, law_nan))  # nothing of the step is exported
++exclude(And(finite_head, any_bad, following != previous))  # the predecessor is kept
++own_two = [nonfinite[2 * t % 16] for t in range(256)]  # a thread that looked only at its own two candidates
++exhibit(Or(*[x != y for x, y in zip(own_two, own_two[1:])]))  # would split the CTA before the barrier
++decision = [any_bad] * 256  # every thread scans the whole shared row after the barrier
++exclude(And(finite_head, any_bad, Or(*[x != y for x, y in zip(decision, decision[1:])])))
++print('DFlash2 selectors: a nonfinite adjusted score stops the walk before it is served (before: SAT; after: UNSAT)')
++
++
++# The context ring's frontier. A ring of `cap` slots holds position p at p mod cap; a hold at the stream's end
++# reads the committed positions from max(from, end - (cap - 1)). After absorbing [start, end) onto [from, prev_end),
++# retainedFrom keeps the frontier at max(prev_end, end) - cap, so rows an overwritten or discarded position left
++# in a slot are never read. Before, an overlapping absorb left the frontier where it was.
++def retained(first, from_, prev_end, start, end, cap):
++    return Max(If(first, start, from_), If(first, end, Max(prev_end, end)) - cap)
++
++
++def frontier(old, kind, prev_f, prev_e, start, stop, plen, cap):
++    # kind 0: a decode item (batch or single), 1: a plain item, 2: a trimmed prompt chunk of a `plen`-row prompt
++    first = Or(start > prev_e, prev_e == 0)
++    live = Max(0, plen - cap)
++    base = If(kind == 2, If(first, Max(start, live), Max(prev_f, live)), If(first, start, prev_f))
++    rule = If(And(kind == 2, stop <= live), Max(prev_f, stop), base)  # a chunk entirely before the live window
++    if old:
++        return rule
++    return If(And(kind == 2, stop <= live), rule, Max(rule, retained(first, rule, prev_e, start, stop, cap)))
++
++
++def ring_run(cap, steps, universe, old, tag, witness, want):
++    """Every sequence of `steps` absorbs over positions [0, universe): a stale read exists (`sat`) or none (`unsat`)."""
++    slot = [[Int(f'{tag}s{r}_{k}') for k in range(cap)] for r in range(steps + 1)]
++    frm, end = [Int(f'{tag}f{r}') for r in range(steps + 1)], [Int(f'{tag}e{r}') for r in range(steps + 1)]
++    kind, start, stop, plen = ([Int(f'{tag}{n}{i}') for i in range(steps)] for n in 'kabp')
++    cons = [frm[0] == 0, end[0] == 0] + [slot[0][k] == -1 for k in range(cap)]
++    for i in range(steps):
++        live = Max(0, plen[i] - cap)
++        ws = If(kind[i] == 0, start[i], Max(start[i], If(kind[i] == 1, stop[i] - cap, live)))  # the rows written
++        last = If(And(kind[i] == 2, stop[i] <= live), start[i], stop[i])  # none: a chunk entirely before the live window
++        cons += [kind[i] >= 0, kind[i] <= 2, start[i] >= 0, stop[i] > start[i], stop[i] <= universe,
++                 plen[i] >= stop[i], plen[i] <= universe, Implies(kind[i] == 0, stop[i] - start[i] <= 8),
++                 frm[i + 1] == frontier(old, kind[i], frm[i], end[i], start[i], stop[i], plen[i], cap), end[i + 1] == stop[i]]
++        for k in range(cap):
++            q = ws + (k - ws) % cap  # the one position the absorb writes into slot k, if any
++            cons.append(slot[i + 1][k] == If(And(q >= ws, q < last), q, slot[i][k]))
++    lo = Max(frm[steps], end[steps] - (cap - 1), 0)  # block row 1 of a hold at the stream's end
++    stale = Or(*[And(IntVal(p) >= lo, IntVal(p) < end[steps], slot[steps][p % cap] != p) for p in range(universe)])
++    s = Solver()
++    s.add(And(cons), end[steps] >= 1, stale)
++    if witness is not None:
++        s.add(witness(kind, start, stop, plen))
++    assert s.check() == want, (tag, old, s.model() if want == sat else 'stale read')
++
++
++for old, want in ((True, sat), (False, unsat)):
++    ring_run(16, 4, 64, old, f'ring{old}', None, want)
++# A 2,048-row prompt, three decoded rows, a replay of the last two, one decoded row, then a hold at 2,049: the
++# discarded row 2050 sits in slot 2. The frontier stays at 3, and row 1 (from 2) never reads it.
++audit = lambda kind, start, stop, plen: And(
++    kind[0] == 1, start[0] == 0, stop[0] == 2048, kind[1] == 0, start[1] == 2048, stop[1] == 2051,
++    kind[2] == 2, start[2] == 2046, stop[2] == 2048, plen[2] == 2048, kind[3] == 0, start[3] == 2048, stop[3] == 2049)
++for old, want in ((True, sat), (False, unsat)):
++    ring_run(2048, 4, 3 * 2048, old, f'wide{old}', audit, want)
++print('DFlash2 context ring: no hold reads a row an overwritten or discarded position left in a slot (before: SAT; after: UNSAT)')
++
++# Sampled block verification stops at pass 0: its hold takes at most seven drafts and never continues to pass 1,
++# so how many proposals are verified never depends on a draw.
++request, limit, eff = Ints('request limit eff')
++bv, gate_ok = Bool('bv'), Bool('gate_ok')
++held = If(bv, If(request <= 7, request, 7), If(request <= limit, request, limit))
++pass1 = If(Or(eff < 2, held <= 7), BoolVal(False), gate_ok)
++exclude(And(0 <= request, request <= 23, 0 <= limit, limit <= 23, bv, Or(held > 7, pass1)))
++exhibit(And(bv, request == 15, limit == 15, If(request <= limit, request, limit) == 15))
++print('Semi-AR block verification: a sampled hold verifies at most seven proposals and never continues (UNSAT)')
++
++# A slot buffer has one owner. slotAlloc allocates, zeroes with cuMemsetD8 and appends to slot_bufs; any step may
++# fail; errdefer b.free() runs on a failure after the allocation, and the drafter's teardown frees what the list
++# holds. Before, the append came first, so a failed memset left the buffer both freed and listed.
++alloc_ok, memset_ok, append_ok = Bools('alloc_ok memset_ok append_ok')
++
++
++def slot_alloc(memset_first):
++    in_list = And(alloc_ok, memset_ok, append_ok) if memset_first else And(alloc_ok, append_ok)
++    return If(And(alloc_ok, Not(And(memset_ok, append_ok))), 1, 0) + If(in_list, 1, 0), in_list
++
++
++freed, in_list = slot_alloc(False)
++exhibit(And(alloc_ok, append_ok, Not(memset_ok), freed > 1))
++freed, in_list = slot_alloc(True)
++exclude(And(alloc_ok, freed != 1))
++exclude(And(Not(alloc_ok), Or(freed != 0, in_list)))
++exclude(And(in_list, Not(And(memset_ok, append_ok))))
++print('DFlash2 slot buffer: one owner on every failure path (before: SAT; after: UNSAT)')
+-- 
+2.54.0 (Apple Git-157)
+

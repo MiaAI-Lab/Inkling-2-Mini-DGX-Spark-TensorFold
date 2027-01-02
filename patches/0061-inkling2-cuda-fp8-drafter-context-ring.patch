@@ -1,0 +1,2745 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: plotarmordev <plotarmordev@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 10:07:00 +0000
+Subject: [PATCH] inkling2: opt-in FP8 drafter context ring
+ (TF_INKLING2_TEMET_RING_W, TF_INKLING2_TEMET_RING_SINK)
+
+I add an opt-in FP8 context ring for the DFlash2 drafter. Unset, nothing
+changes: the stock 2,048-row BF16 window stays.
+
+TF_INKLING2_TEMET_RING_W=128, 256, 512, 1024 or 2048 stores each layer's
+committed keys and values as FP8 E4M3 rows in a ring of that many slots a
+stream; TF_INKLING2_TEMET_RING_SINK=64 (for the widths up to 1024) keeps a
+stream's first 64 committed rows in a write-once sink behind it. Only rows
+the target has verified are committed. A stream's drafter context, its
+committed keys and values, shrinks from 41.94 MB to 2.05 MB at 128, 3.40 MB
+at 256, 6.10 MB at 512, 11.51 MB at 1024 with the sink and 21.65 MB at 2048
+(the server logs this figure for the width in use; the drafter's weights do
+not change). The kernels live in their own image (inkling2_dflash_ring); the
+stock DFlash2 image is not touched. Both settings are rows of the strict
+environment table, so a malformed value is refused by name when the CUDA
+backend starts.
+
+The target verifies every token, so a greedy reply is the same reply, token
+for token, as with the ring off. A sampled reply follows the target's
+distribution exactly, as before. Under a rule that verifies drafts by the
+keyed race (a top_p below 1 with top_k off, for instance) it is also the
+no-drafter reply token for token. Under block verification it depends on
+the draft model's proposals, as it does for any draft model, so it can
+differ from the ring-off reply at the same seed.
+
+One thing does change for drafts: a prompt resumed from the prompt cache
+starts its turn with an empty ring, since snapshots do not carry the ring
+in this patch. The frontier of patch 0057 (mini_dflash_ring.zig's
+retainedFrom, which keeps a hold from reading rows a rewind has left in a
+slot) serves the FP8 ring at its own width and the stock window when the
+ring is off.
+
+zig/tests/inkling2_ring_live.cu checks the three kernels against a float64
+reference (inkling2_ring_ref.cpp) on a device.
+---
+ docs/environment.md                           |   2 +
+ zig/build/cuda_kernels.zig                    |   1 +
+ zig/kernels/cuda/inkling2/dflash_ring.cu      | 467 +++++++++++++++
+ zig/kernels/cuda/inkling2/dflash_ring.cuh     |  91 +++
+ zig/src/cuda/kernels.zig                      |   1 +
+ zig/src/families/inkling2/mini_backend.zig    | 111 +++-
+ zig/src/families/inkling2/mini_dflash.zig     | 263 +++++++--
+ .../families/inkling2/mini_dflash_ring.zig    | 553 +++++++++++++++++-
+ zig/src/families/inkling2/mini_native.zig     |   3 +-
+ zig/src/platform/environment.zig              |   2 +
+ zig/src/platform/environment_test.zig         |   5 +
+ zig/tests/inkling2_ring_live.cu               | 294 ++++++++++
+ zig/tests/inkling2_ring_ref.cpp               | 412 +++++++++++++
+ zig/tests/inkling2_ring_ref.h                 |  43 ++
+ 14 files changed, 2183 insertions(+), 65 deletions(-)
+ create mode 100644 zig/kernels/cuda/inkling2/dflash_ring.cu
+ create mode 100644 zig/kernels/cuda/inkling2/dflash_ring.cuh
+ create mode 100644 zig/tests/inkling2_ring_live.cu
+ create mode 100644 zig/tests/inkling2_ring_ref.cpp
+ create mode 100644 zig/tests/inkling2_ring_ref.h
+
+diff --git a/docs/environment.md b/docs/environment.md
+index a20973d73..711cbd212 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -47,6 +47,8 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TF_HY4_MEM_FLOOR_GIB` | Whole GiB of MemAvailable below which `tf-hy4-cuda-generate`'s loader stops; default 10 |
+ | `TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS` | Exactly `0` or `1`, checked when the CUDA backend starts; default off ([profiles](profiles.md)) |
+ | `TF_PROMPT_INTERMEDIATE` | Exactly `0` or `1`, checked when the CUDA backend starts; default off. `1` keeps Flash Next's ladder of intermediate prompt-cache checkpoints under a long prompt's history |
++| `TF_INKLING2_TEMET_RING_W` | Exactly `0`, `128`, `256`, `512`, `1024` or `2048`, read when the Inkling 2 Mini DFlash2 drafter loads; default `0`. `0` keeps the stock 2,048-row BF16 context window, bit for bit. A width stores each layer's committed keys and values as FP8 E4M3 rows in a ring of that many slots a stream and keeps the newest committed row exact: a stream's drafter context, its committed keys and values, shrinks from 41.94 MB to 2.05 MB at 128, 3.40 MB at 256, 6.10 MB at 512, 11.51 MB at 1024 (with 64 sink rows, 3.64x smaller than BF16) and 21.65 MB at 2048 (`sink=0` only, 1.94x smaller than BF16); the drafter's weights do not change. Draft proposals only; the target still verifies every drafted token, so a greedy reply does not change and a sampled reply keeps the target's distribution exactly (under block verification its tokens depend on the draft model's proposals, as they do for any draft model) |
++| `TF_INKLING2_TEMET_RING_SINK` | Exactly `0` or `64`, read with `TF_INKLING2_TEMET_RING_W`; default `0`. `64` keeps a stream's first 64 committed rows in a write-once sink behind the ring for widths `128..1024`; `TF_INKLING2_TEMET_RING_W=0` or `2048` refuses a nonzero sink |
+ | `TENSORFOLD_LFM2_KV_PAGES` | Exactly `0` or `1`, checked when the CUDA backend starts; unset leases pool pages ([profiles](profiles.md)) |
+ | `TENSORFOLD_UNIFIED_HOST_COUNTS` | Exactly `0` or `1`, checked when the CUDA backend starts. An integrated GPU on Linux admits against `/proc/meminfo` with `1` and against the CUDA pool with `0`; unset, it reads the pool under WSL2 (`WSL_DISTRO_NAME` set) and `/proc/meminfo` otherwise ([Windows](WINDOWS.md)) |
+ | `TF_HEAD_GEOMETRY` | Whole native-size nonnegative geometry count in the head benchmark |
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index 1dff79fd0..c2f5368e2 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -168,6 +168,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "inkling2_loop", .src = "inkling2/loop", .flags = glue }, // Inkling 2 Mini: loop messages, gates
+     .{ .name = "inkling2_mtp", .src = "inkling2/mtp", .flags = glue }, // Inkling 2 Mini: DSpark drafter, taps, conv backups
+     .{ .name = "inkling2_dflash", .src = "inkling2/dflash", .flags = glue }, // Inkling 2 Mini: DFlash2 drafter
++    .{ .name = "inkling2_dflash_ring", .src = "inkling2/dflash_ring", .flags = &.{"-O3"}, .arch_specific = true }, // Inkling 2 Mini: the drafter's FP8 context ring
+     .{ .name = "glm_quant", .flags = torch_ops }, // ours: GLM's draft-only weight quantizers, torch at load in the Python family
+     .{ .name = "exl3_linear", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } }, // exl3/linear.cu's device code, tensorfold_exl3_linear_v5
+     .{ .name = "exl3_experts", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } }, // exl3/experts.cu's device code, tensorfold_exl3_experts
+diff --git a/zig/kernels/cuda/inkling2/dflash_ring.cu b/zig/kernels/cuda/inkling2/dflash_ring.cu
+new file mode 100644
+index 000000000..7ecf6323f
+--- /dev/null
++++ b/zig/kernels/cuda/inkling2/dflash_ring.cu
+@@ -0,0 +1,467 @@
++// The DFlash2 drafter's commit-only ring (TF_INKLING2_TEMET_RING_W): its own image; the stock image is untouched.
++#include <cuda_bf16.h>
++#include <cuda_fp16.h>
++#include <stdint.h>
++// The ring's byte layout and FP8 codes, shared with its host mirror and the device test's reference.
++#include "dflash_ring.cuh"
++
++namespace {
++constexpr int HD = 128;
++constexpr int KVH = 8;
++constexpr int QH = 32;
++constexpr int KVW = KVH * HD;
++constexpr int CH = 16;
++// A Semi-AR stream's commit state holds every layer's committed keys, then their values, 16 rows each.
++constexpr int COMMIT = 16;
++__device__ __forceinline__ float bf(__nv_bfloat16 x) { return __bfloat162float(x); }
++__device__ __forceinline__ __nv_bfloat16 tobf(float x) { return __float2bfloat16_rn(x); }
++__device__ __forceinline__ __nv_bfloat16* semiK(uint64_t base, int layer) {
++    return reinterpret_cast<__nv_bfloat16*>(base) + (long long)layer * 2 * COMMIT * KVW;
++}
++__device__ __forceinline__ __nv_bfloat16* semiV(uint64_t base, int layer) { return semiK(base, layer) + COMMIT * KVW; }
++
++// One stream's slot: every layer's ring block (dflash_ring.cuh), then every layer's anchor row, K then V.
++__device__ __forceinline__ unsigned char* ring_layer(uint64_t slot, int layer, int block_bytes) {
++    return reinterpret_cast<unsigned char*>(slot) + (long long)layer * block_bytes;
++}
++__device__ __forceinline__ const __nv_bfloat16* ring_anchor(uint64_t slot, int layer, int layers, int block_bytes) {
++    return reinterpret_cast<const __nv_bfloat16*>(slot + (unsigned long long)layers * block_bytes) +
++           (long long)layer * 2 * KVW;
++}
++// The RMS normalization's scale of one head row: 64 threads hold its two halves, as normRope sums them.
++__device__ __forceinline__ float ring_rms(float a, float b, float* red, float eps) {
++    float s = a * a + b * b;
++    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
++    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = s;
++    __syncthreads();
++    return rsqrtf((red[0] + red[1]) / HD + eps);
++}
++// The largest magnitude over the block's 64 threads, for the row's one scale.
++__device__ __forceinline__ float ring_top(float a, float b, float* red) {
++    float m = fmaxf(fabsf(a), fabsf(b));
++    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
++    if ((threadIdx.x & 31) == 0) red[2 + (threadIdx.x >> 5)] = m;
++    __syncthreads();
++    return fmaxf(red[2], red[3]);
++}
++// One head row's two codes a thread and its scale into a ring or sink slot.
++__device__ __forceinline__ void ring_store(unsigned char* block, unsigned kv, bool sink, unsigned head, unsigned row,
++                                           int width, float sc, unsigned char a, unsigned char b) {
++    const unsigned at = ring_code_at(kv, sink, head, row, width), d = threadIdx.x;
++    block[at + d] = a;
++    block[at + HD / 2 + d] = b;
++    if (d == 0) *reinterpret_cast<float*>(block + ring_scale_at(kv, sink, head, row, width)) = sc;
++}
++// Two E4M3FN codes (low byte first) widened to float2: native SM89+ PTX (0/254 diffs vs ring_e4m3), scalar fallback.
++__device__ __forceinline__ float2 ring_e4m3x2(unsigned two) {
++#if __CUDA_ARCH__ >= 890
++    unsigned h2;
++    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(static_cast<unsigned short>(two)));
++    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
++#else
++    return make_float2(ring_e4m3(two & 255u), ring_e4m3((two >> 8) & 255u));
++#endif
++}
++// Two FP32 values rounded to a packed BF16 pair (low value first).
++__device__ __forceinline__ unsigned ring_pack2(float a, float b) {
++    const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
++    return *reinterpret_cast<const unsigned*>(&h);
++}
++// Two FP32 values rounded to BF16 and widened back to FP32, matching the BF16 tile boundary.
++__device__ __forceinline__ float2 ring_bf2(float a, float b) {
++    const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
++    return __bfloat1622float2(h);
++}
++// Eight codes of a value row as the tile holds them: BF16.
++__device__ __forceinline__ uint4 ring_values(const unsigned char* codes, float sc) {
++    const uint2 vc = *reinterpret_cast<const uint2*>(codes);
++    const float2 f0 = ring_e4m3x2(vc.x), f1 = ring_e4m3x2(vc.x >> 16);
++    const float2 f2 = ring_e4m3x2(vc.y), f3 = ring_e4m3x2(vc.y >> 16);
++    return make_uint4(ring_pack2(f0.x * sc, f0.y * sc), ring_pack2(f1.x * sc, f1.y * sc),
++                      ring_pack2(f2.x * sc, f2.y * sc), ring_pack2(f3.x * sc, f3.y * sc));
++}
++// Two angles as one: the cosine and sine of their sum.
++__device__ __forceinline__ float2 ring_add(float2 a, float2 b) {
++    return make_float2(a.x * b.x - a.y * b.y, a.y * b.x + a.x * b.y);
++}
++// Four rotary pairs of a stored key; `codes` holds a half's four codes, `front` turns each pair by start.
++__device__ __forceinline__ void ring_turn4(const unsigned char* codes, const float2* ph, const float2* front, float sc,
++                                           uint2& low, uint2& high) {
++    const unsigned ca = *reinterpret_cast<const unsigned*>(codes);
++    const unsigned cb = *reinterpret_cast<const unsigned*>(codes + HD / 2);
++    {
++        const float2 ra = ring_e4m3x2(ca), rb = ring_e4m3x2(cb);
++        const float2 a = ring_bf2(ra.x * sc, ra.y * sc), b = ring_bf2(rb.x * sc, rb.y * sc);
++        const float2 w0 = ring_add(ph[0], front[0]), w1 = ring_add(ph[1], front[1]);
++        low.x = ring_pack2(a.x * w0.x - b.x * w0.y, a.y * w1.x - b.y * w1.y);
++        high.x = ring_pack2(b.x * w0.x + a.x * w0.y, b.y * w1.x + a.y * w1.y);
++    }
++    {
++        const float2 ra = ring_e4m3x2(ca >> 16), rb = ring_e4m3x2(cb >> 16);
++        const float2 a = ring_bf2(ra.x * sc, ra.y * sc), b = ring_bf2(rb.x * sc, rb.y * sc);
++        const float2 w2 = ring_add(ph[2], front[2]), w3 = ring_add(ph[3], front[3]);
++        low.y = ring_pack2(a.x * w2.x - b.x * w2.y, a.y * w3.x - b.y * w3.y);
++        high.y = ring_pack2(b.x * w2.x + a.x * w2.y, b.y * w3.x + a.y * w3.y);
++    }
++}
++// Shared-memory address and BF16 Tensor-Core matrix primitives (SM80+, including SM120/SM121).
++__device__ __forceinline__ unsigned ring_smem(const void* p) {
++    return static_cast<unsigned>(__cvta_generic_to_shared(p));
++}
++__device__ __forceinline__ void ring_ldm4(uint32_t (&r)[4], const void* p) {
++    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
++                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
++                 : "r"(ring_smem(p)));
++}
++__device__ __forceinline__ void ring_ldm4t(uint32_t (&r)[4], const void* p) {
++    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
++                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
++                 : "r"(ring_smem(p)));
++}
++__device__ __forceinline__ void ring_mma(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
++                                         uint32_t b0, uint32_t b1) {
++    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
++        "{%0, %1, %2, %3};\n"
++        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++}
++}  // namespace
++
++// Committed rows' keys, normalized, and values as FP8 a head row: ring slot pos % width, sink row pos below `sink`.
++extern "C" __global__ void __launch_bounds__(64) tf_ink2d_ring_ctx_kv(
++        const __nv_bfloat16* __restrict__ kv, const __nv_bfloat16* __restrict__ kn, const long long* __restrict__ pos_of,
++        const uint64_t* __restrict__ ring_of, const unsigned char* __restrict__ last_of, long long pos0, uint64_t ring,
++        int last, int layer, int layers, int width, int block_bytes, int sink, float eps,
++        const float* __restrict__ freq) {
++    __shared__ float red[4];
++    const int r = blockIdx.x, kh = blockIdx.y, d = threadIdx.x;
++    const long long p = pos_of ? pos_of[r] : pos0 + r;
++    const uint64_t slot = ring_of ? ring_of[r] : ring;
++    // A batch names each row's position, slot and anchor flag; one stream passes `pos0`, `ring`, `last`. grid (N, KVH).
++    const bool anchor = last_of ? last_of[r] != 0 : (last != 0 && r == (int)gridDim.x - 1);
++    unsigned char* block = ring_layer(slot, layer, block_bytes);
++    __nv_bfloat16* exact = const_cast<__nv_bfloat16*>(ring_anchor(slot, layer, layers, block_bytes)) + kh * HD;
++    const __nv_bfloat16* row = kv + (long long)r * 2 * KVW + kh * HD;
++    const bool enters = sink != 0 && p < sink;
++    const unsigned rrow = (unsigned)(p & (width - 1));
++    float a = bf(row[d]), b = bf(row[HD / 2 + d]);
++    const float rinv = ring_rms(a, b, red, eps);
++    a = bf(tobf(bf(kn[d]) * bf(tobf(a * rinv))));
++    b = bf(tobf(bf(kn[HD / 2 + d]) * bf(tobf(b * rinv))));
++    {
++        const float sc = ring_scale(ring_top(a, b, red));
++        const unsigned char ca = (unsigned char)ring_code(a / sc), cb = (unsigned char)ring_code(b / sc);
++        ring_store(block, 0, false, kh, rrow, width, sc, ca, cb);
++        if (enters) ring_store(block, 0, true, kh, (unsigned)p, width, sc, ca, cb);
++    }
++    if (anchor) {
++        // The anchor keeps its exact key, turned at its position, as the stock window would have stored it.
++        const float2 w = ring_angle((float)p * freq[d]);
++        exact[d] = tobf(a * w.x - b * w.y);
++        exact[HD / 2 + d] = tobf(b * w.x + a * w.y);
++    }
++    __syncthreads();  // every thread has read the key's two maxima before the value replaces them
++    a = bf(row[KVW + d]);
++    b = bf(row[KVW + HD / 2 + d]);
++    {
++        const float sc = ring_scale(ring_top(a, b, red));
++        const unsigned char ca = (unsigned char)ring_code(a / sc), cb = (unsigned char)ring_code(b / sc);
++        ring_store(block, 1, false, kh, rrow, width, sc, ca, cb);
++        if (enters) ring_store(block, 1, true, kh, (unsigned)p, width, sc, ca, cb);
++    }
++    if (anchor) {
++        exact[KVW + d] = row[KVW + d];
++        exact[KVW + HD / 2 + d] = row[KVW + HD / 2 + d];
++    }
++}
++
++// One key head's rows for a stream: BF16 Tensor-Core Q*K^T and P*V over 32-key tiles, D=128 split across 4 warps/tile.
++template <bool SEMI>
++__device__ __forceinline__ void ring_attn(
++        const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kb, const __nv_bfloat16* __restrict__ vb,
++        const uint64_t* __restrict__ rings, const long long* __restrict__ starts, const long long* __restrict__ froms,
++        const unsigned* __restrict__ roots, const uint64_t* __restrict__ semi_states, int layer, int layers, int rows,
++        int past, float scale, float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pacc, int width,
++        int block_bytes, int sink, const float2* __restrict__ phase, const float* __restrict__ freq) {
++    constexpr int TK = 32;
++    constexpr int PAD = HD + 8;  // 136 bf16 = 272 B: 16-byte aligned, bank-conflict-free for ldmatrix x4 / x4.trans
++    union SharedKS {
++        __nv_bfloat16 k[TK][PAD];  // 8,704 B
++        float4 s[1024];            // 16,384 B: 2 M-tiles x 4 j x 4 warps x 32 lanes (or 4 M-tiles x 2 j x 4 warps)
++    };
++    __shared__ __align__(16) SharedKS sh_ks;
++    __shared__ __align__(16) __nv_bfloat16 sm_v[TK][PAD];  // 8,704 B
++    __shared__ __align__(16) float2 sm_front[HD / 2];      // 512 B (total static smem = 25,600 B <= 32 KB)
++    const int s = blockIdx.x, kh = blockIdx.y, c = blockIdx.z;
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    // Batched serving (S >= 4) splits keys across 4 active chunks; solo/small batches keep all 16 chunks active.
++    const int active_ch = gridDim.x >= 4 ? 4 : CH;
++    if (c >= active_ch) {
++#pragma unroll
++        for (int h = 0; h < 4; ++h) {
++            const long long at = ((long long)(s * rows + warp) * QH + kh * 4 + h) * CH + c;
++            *reinterpret_cast<float4*>(pacc + at * HD + lane * 4) = make_float4(0.f, 0.f, 0.f, 0.f);
++            if (lane == 0) {
++                pm[at] = -INFINITY;
++                pl[at] = 0.f;
++            }
++        }
++        return;
++    }
++    const long long start = starts[s], from = froms[s];
++    if (tid < HD / 2) sm_front[tid] = ring_angle((float)start * freq[tid]);
++    // The newest `width` positions this sequence holds; the anchor is the newest of them, the ring stores the rest.
++    long long lc = start < width ? start : width;
++    const long long gap = start > from ? start - from : 0;
++    if (gap < lc) lc = gap;
++    const long long outside = start - lc;
++    const int n_sink = (sink != 0 && roots[s] != 0) ? (outside < sink ? (int)outside : sink) : 0;
++    const int n_ring = lc > 0 ? (int)lc - 1 : 0;
++    const int n_anchor = lc > 0 ? 1 : 0;
++    const int n_store = n_sink + n_ring, n_past_end = n_store + n_anchor + past;
++    const int T = n_past_end + rows, L = (T + active_ch - 1) / active_ch;
++    const int n0 = c * L, n1 = n0 + L < T ? n0 + L : T;
++    const unsigned first = (unsigned)(start - lc);
++    // Four warps share each 16-query tile (4 block rows x 4 heads), splitting D=128 into four 32-dim slices.
++    uint32_t qa[2][4];
++    {
++        const int warp_m = warp >> 2, warp_sub = warp & 3, g = lane >> 2, t = lane & 3;
++        const int mr0 = warp_m * 16 + g, mr1 = mr0 + 8;
++        const __nv_bfloat16* qp0 = q + ((long long)(s * rows + (mr0 >> 2)) * QH + kh * 4 + (mr0 & 3)) * HD + warp_sub * 32 + 2 * t;
++        const __nv_bfloat16* qp1 = q + ((long long)(s * rows + (mr1 >> 2)) * QH + kh * 4 + (mr1 & 3)) * HD + warp_sub * 32 + 2 * t;
++#pragma unroll
++        for (int ks = 0; ks < 2; ++ks) {
++            const uint32_t* s0 = reinterpret_cast<const uint32_t*>(qp0 + ks * 16);
++            const uint32_t* s1 = reinterpret_cast<const uint32_t*>(qp1 + ks * 16);
++            qa[ks][0] = s0[0];
++            qa[ks][1] = s1[0];
++            qa[ks][2] = s0[4];
++            qa[ks][3] = s1[4];
++        }
++    }
++    float m[2] = {-INFINITY, -INFINITY};
++    float l[2] = {0.f, 0.f};
++    float acc[4][4];
++#pragma unroll
++    for (int n = 0; n < 4; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
++    __syncthreads();  // sm_front is ready before staging starts
++    for (int base = n0; base < n1; base += TK) {
++        // Stage 32 K and V rows cooperatively: all 16 chunks/row do 4 K rotary pairs + 8 V codes (0% divergence).
++        for (int idx = tid; idx < TK * 16; idx += blockDim.x) {
++            const int tr = idx >> 4, ch16 = idx & 15;
++            const int c0 = ch16 * 8, k0 = ch16 * 4;
++            const int n = base + tr;
++            if (n < n_store) {
++                const unsigned char* block = ring_layer(rings[s], layer, block_bytes);
++                const bool in_sink = n < n_sink;
++                const int i = n - n_sink;
++                const unsigned pos = in_sink ? (unsigned)n : first + (unsigned)i;
++                const unsigned rowi = pos & (unsigned)(width - 1);
++                const unsigned char* kcodes = block + ring_code_at(0, in_sink, kh, rowi, width);
++                const float ks = *reinterpret_cast<const float*>(block + ring_scale_at(0, in_sink, kh, rowi, width));
++                const float vs = *reinterpret_cast<const float*>(block + ring_scale_at(1, in_sink, kh, rowi, width));
++                *reinterpret_cast<uint4*>(&sm_v[tr][c0]) =
++                    ring_values(block + ring_code_at(1, in_sink, kh, rowi, width) + c0, vs);
++                // Sink and ring rows share one logical walk ending just before the anchor.
++                const unsigned behind = n_store + n_anchor - n - 1;
++                uint2 kl, kh2;
++                ring_turn4(kcodes + k0, phase + behind * (HD / 2) + k0, sm_front + k0, ks, kl, kh2);
++                *reinterpret_cast<uint2*>(&sh_ks.k[tr][k0]) = kl;
++                *reinterpret_cast<uint2*>(&sh_ks.k[tr][HD / 2 + k0]) = kh2;
++            } else if (n < n1) {
++                const __nv_bfloat16 *kr, *vr;
++                if (n < n_store + n_anchor) {
++                    kr = ring_anchor(rings[s], layer, layers, block_bytes) + kh * HD;
++                    vr = kr + KVW;
++                } else if (n < n_past_end) {
++                    kr = semiK(semi_states[s], layer) + (n - n_store - n_anchor) * KVW + kh * HD;
++                    vr = semiV(semi_states[s], layer) + (n - n_store - n_anchor) * KVW + kh * HD;
++                } else {
++                    kr = kb + ((long long)s * rows + (n - n_past_end)) * KVW + kh * HD;
++                    vr = vb + ((long long)s * rows + (n - n_past_end)) * KVW + kh * HD;
++                }
++                *reinterpret_cast<uint4*>(&sh_ks.k[tr][c0]) = *reinterpret_cast<const uint4*>(kr + c0);
++                *reinterpret_cast<uint4*>(&sm_v[tr][c0]) = *reinterpret_cast<const uint4*>(vr + c0);
++            } else {
++                *reinterpret_cast<uint4*>(&sh_ks.k[tr][c0]) = make_uint4(0u, 0u, 0u, 0u);
++                *reinterpret_cast<uint4*>(&sm_v[tr][c0]) = make_uint4(0u, 0u, 0u, 0u);
++            }
++        }
++        __syncthreads();
++        const int warp_m = (threadIdx.x >> 7), warp_sub = (threadIdx.x >> 5) & 3;
++        const int t = threadIdx.x & 3, mt = (threadIdx.x & 31) >> 3, l8 = threadIdx.x & 7;
++        const int d_base = warp_sub * 32;
++        // Partial Q[16, 32] * K[32, 32]^T on BF16 Tensor Cores (8 MMAs per warp).
++        float sc[4][4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.f;
++#pragma unroll
++        for (int ks = 0; ks < 2; ++ks) {
++#pragma unroll
++            for (int jb = 0; jb < 2; ++jb) {
++                uint32_t kfrag[4];
++                ring_ldm4(kfrag, &sh_ks.k[16 * jb + (mt >> 1) * 8 + l8][d_base + 16 * ks + (mt & 1) * 8]);
++                ring_mma(sc[2 * jb], qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], kfrag[0], kfrag[1]);
++                ring_mma(sc[2 * jb + 1], qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], kfrag[2], kfrag[3]);
++            }
++        }
++        __syncthreads();  // sh_ks.k is dead; reuse sh_ks.s to reduce the 4 D-slices deterministically
++        if (rows <= 8) {
++#pragma unroll
++            for (int j = 0; j < 4; ++j)
++                sh_ks.s[((warp_m * 4 + j) * 4 + warp_sub) * 32 + lane] =
++                    make_float4(sc[j][0], sc[j][1], sc[j][2], sc[j][3]);
++            __syncthreads();
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const float4 a = sh_ks.s[((warp_m * 4 + j) * 4 + 0) * 32 + lane];
++                const float4 b = sh_ks.s[((warp_m * 4 + j) * 4 + 1) * 32 + lane];
++                const float4 d2 = sh_ks.s[((warp_m * 4 + j) * 4 + 2) * 32 + lane];
++                const float4 d3 = sh_ks.s[((warp_m * 4 + j) * 4 + 3) * 32 + lane];
++                sc[j][0] = (a.x + b.x) + (d2.x + d3.x);
++                sc[j][1] = (a.y + b.y) + (d2.y + d3.y);
++                sc[j][2] = (a.z + b.z) + (d2.z + d3.z);
++                sc[j][3] = (a.w + b.w) + (d2.w + d3.w);
++            }
++        } else {
++#pragma unroll
++            for (int half = 0; half < 2; ++half) {
++#pragma unroll
++                for (int jj = 0; jj < 2; ++jj) {
++                    const int j = 2 * half + jj;
++                    sh_ks.s[((warp_m * 2 + jj) * 4 + warp_sub) * 32 + lane] =
++                        make_float4(sc[j][0], sc[j][1], sc[j][2], sc[j][3]);
++                }
++                __syncthreads();
++#pragma unroll
++                for (int jj = 0; jj < 2; ++jj) {
++                    const int j = 2 * half + jj;
++                    const float4 a = sh_ks.s[((warp_m * 2 + jj) * 4 + 0) * 32 + lane];
++                    const float4 b = sh_ks.s[((warp_m * 2 + jj) * 4 + 1) * 32 + lane];
++                    const float4 d2 = sh_ks.s[((warp_m * 2 + jj) * 4 + 2) * 32 + lane];
++                    const float4 d3 = sh_ks.s[((warp_m * 2 + jj) * 4 + 3) * 32 + lane];
++                    sc[j][0] = (a.x + b.x) + (d2.x + d3.x);
++                    sc[j][1] = (a.y + b.y) + (d2.y + d3.y);
++                    sc[j][2] = (a.z + b.z) + (d2.z + d3.z);
++                    sc[j][3] = (a.w + b.w) + (d2.w + d3.w);
++                }
++                if (half == 0) __syncthreads();
++            }
++        }
++        // Online softmax with exact Semi-AR and tail masking; P rounded to BF16 matching V Tensor-Core input.
++        const bool semi_hi = !SEMI || warp_m >= 2;  // warp_m 0..1 hold block rows j=0..7 (C_{m-1}); warp_m 2..3 hold j=8..15
++        const int semi_lim = semi_hi ? n1 : (n_past_end + 8 < n1 ? n_past_end + 8 : n1);
++        float mx[2] = {-INFINITY, -INFINITY};
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const int kp0 = base + 8 * j + 2 * t;
++            const bool l0 = kp0 < semi_lim, l1 = kp0 + 1 < semi_lim;
++            sc[j][0] = l0 ? sc[j][0] * scale : -INFINITY;
++            sc[j][1] = l1 ? sc[j][1] * scale : -INFINITY;
++            sc[j][2] = l0 ? sc[j][2] * scale : -INFINITY;
++            sc[j][3] = l1 ? sc[j][3] * scale : -INFINITY;
++            mx[0] = fmaxf(mx[0], fmaxf(sc[j][0], sc[j][1]));
++            mx[1] = fmaxf(mx[1], fmaxf(sc[j][2], sc[j][3]));
++        }
++        float alpha[2], mu[2];
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 1));
++            mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 2));
++            const float mn = fmaxf(m[i], mx[i]);
++            mu[i] = mn == -INFINITY ? 0.f : mn;
++            alpha[i] = m[i] == -INFINITY ? 0.f : __expf(m[i] - mu[i]);
++            m[i] = mn;
++            l[i] *= alpha[i];
++        }
++#pragma unroll
++        for (int n = 0; n < 4; ++n) {
++            acc[n][0] *= alpha[0];
++            acc[n][1] *= alpha[0];
++            acc[n][2] *= alpha[1];
++            acc[n][3] *= alpha[1];
++        }
++        // P[16, 32] * V[32, 32] on BF16 Tensor Cores (8 MMAs per warp, register-resident O, 4 regs for P).
++#pragma unroll
++        for (int u = 0; u < 2; ++u) {
++            uint32_t pa[4];
++#pragma unroll
++            for (int kk = 0; kk < 2; ++kk) {
++                const int j = 2 * u + kk;
++                const float p00 = sc[j][0] == -INFINITY ? 0.f : __expf(sc[j][0] - mu[0]);
++                const float p01 = sc[j][1] == -INFINITY ? 0.f : __expf(sc[j][1] - mu[0]);
++                const float p10 = sc[j][2] == -INFINITY ? 0.f : __expf(sc[j][2] - mu[1]);
++                const float p11 = sc[j][3] == -INFINITY ? 0.f : __expf(sc[j][3] - mu[1]);
++                const __nv_bfloat162 b0 = __floats2bfloat162_rn(p00, p01);
++                const __nv_bfloat162 b1 = __floats2bfloat162_rn(p10, p11);
++                const float2 f0 = __bfloat1622float2(b0), f1 = __bfloat1622float2(b1);
++                l[0] += f0.x + f0.y;
++                l[1] += f1.x + f1.y;
++                pa[2 * kk] = *reinterpret_cast<const uint32_t*>(&b0);
++                pa[2 * kk + 1] = *reinterpret_cast<const uint32_t*>(&b1);
++            }
++#pragma unroll
++            for (int nb = 0; nb < 2; ++nb) {
++                uint32_t vfrag[4];
++                ring_ldm4t(vfrag, &sm_v[16 * u + (mt & 1) * 8 + l8][d_base + 16 * nb + (mt >> 1) * 8]);
++                ring_mma(acc[2 * nb], pa[0], pa[1], pa[2], pa[3], vfrag[0], vfrag[1]);
++                ring_mma(acc[2 * nb + 1], pa[0], pa[1], pa[2], pa[3], vfrag[2], vfrag[3]);
++            }
++        }
++        __syncthreads();
++    }
++    l[0] += __shfl_xor_sync(0xffffffffu, l[0], 1);
++    l[0] += __shfl_xor_sync(0xffffffffu, l[0], 2);
++    l[1] += __shfl_xor_sync(0xffffffffu, l[1], 1);
++    l[1] += __shfl_xor_sync(0xffffffffu, l[1], 2);
++    const int warp_m = threadIdx.x >> 7, warp_sub = (threadIdx.x >> 5) & 3;
++    const int g = (threadIdx.x & 31) >> 2, t = threadIdx.x & 3;
++    const int mr0 = warp_m * 16 + g, mr1 = mr0 + 8;
++    const long long at0 = ((long long)(s * rows + (mr0 >> 2)) * QH + kh * 4 + (mr0 & 3)) * CH + c;
++    const long long at1 = ((long long)(s * rows + (mr1 >> 2)) * QH + kh * 4 + (mr1 & 3)) * CH + c;
++#pragma unroll
++    for (int n = 0; n < 4; ++n) {
++        const int col = warp_sub * 32 + 8 * n + 2 * t;
++        *reinterpret_cast<float2*>(pacc + at0 * HD + col) = make_float2(acc[n][0], acc[n][1]);
++        *reinterpret_cast<float2*>(pacc + at1 * HD + col) = make_float2(acc[n][2], acc[n][3]);
++    }
++    if (warp_sub == 0 && t == 0) {
++        pm[at0] = m[0];
++        pl[at0] = l[0];
++        pm[at1] = m[1];
++        pl[at1] = l[1];
++    }
++}
++
++// The block's `rows` rows (8 or 16) attend to the ring, the sink, the anchor and every block key, over CH chunks.
++extern "C" __global__ void __launch_bounds__(512, 2) tf_ink2d_ring_attn_part(
++        const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kb, const __nv_bfloat16* __restrict__ vb,
++        const uint64_t* __restrict__ rings, const long long* __restrict__ starts, const long long* __restrict__ froms,
++        const unsigned* __restrict__ roots, int layer, int layers, int rows, float scale, float* __restrict__ pm,
++        float* __restrict__ pl, float* __restrict__ pacc, int width, int block_bytes, int sink,
++        const float2* __restrict__ phase, const float* __restrict__ freq) {
++    ring_attn<false>(q, kb, vb, rings, starts, froms, roots, nullptr, layer, layers, rows, 0, scale, pm, pl, pacc, width,
++                     block_bytes, sink, phase, freq);
++}
++
++// Semi-AR Pass m >= 1: 16 rows a stream ([C_{m-1}, D_m]); C_{m-1} never attends to D_m. grid (S, KVH, CH), 512 threads.
++extern "C" __global__ void __launch_bounds__(512, 2) tf_ink2d_ring_attn_semiar(
++        const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kb, const __nv_bfloat16* __restrict__ vb,
++        const uint64_t* __restrict__ rings, const long long* __restrict__ starts, const long long* __restrict__ froms,
++        const unsigned* __restrict__ roots, const uint64_t* __restrict__ semi_states, int layer, int layers, float scale,
++        float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pacc, int past_commit, int save_commit,
++        int width, int block_bytes, int sink, const float2* __restrict__ phase, const float* __restrict__ freq) {
++    const int s = blockIdx.x, kh = blockIdx.y, tid = threadIdx.x, j = tid >> 5, lane = tid & 31;
++    // With `save_commit`, the first eight warps of chunk 0 first keep C_{m-1}'s keys and values for later passes.
++    if (blockIdx.z == 0 && save_commit != 0 && j < 8) {
++        const long long rb = (long long)s * 16 + j;
++        const __nv_bfloat16* ksrc = kb + rb * KVW + kh * HD + lane * 4;
++        const __nv_bfloat16* vsrc = vb + rb * KVW + kh * HD + lane * 4;
++        __nv_bfloat16* kdst = semiK(semi_states[s], layer) + (long long)(past_commit + j) * KVW + kh * HD + lane * 4;
++        __nv_bfloat16* vdst = semiV(semi_states[s], layer) + (long long)(past_commit + j) * KVW + kh * HD + lane * 4;
++        *reinterpret_cast<uint2*>(kdst) = *reinterpret_cast<const uint2*>(ksrc);
++        *reinterpret_cast<uint2*>(vdst) = *reinterpret_cast<const uint2*>(vsrc);
++    }
++    ring_attn<true>(q, kb, vb, rings, starts, froms, roots, semi_states, layer, layers, 16, past_commit, scale, pm, pl, pacc,
++                    width, block_bytes, sink, phase, freq);
++}
+diff --git a/zig/kernels/cuda/inkling2/dflash_ring.cuh b/zig/kernels/cuda/inkling2/dflash_ring.cuh
+new file mode 100644
+index 000000000..38e0d1e46
+--- /dev/null
++++ b/zig/kernels/cuda/inkling2/dflash_ring.cuh
+@@ -0,0 +1,91 @@
++// The DFlash2 drafter's FP8 context ring (TF_INKLING2_TEMET_RING_W): the byte layout of a stream's ring and sink rows
++// and the FP8 E4M3 codes. Its CUDA kernels (dflash_ring.cu), its host mirror (mini_dflash_ring.zig) and the device
++// test's reference (inkling2_ring_ref.cpp) all read this layout.
++#ifndef DFLASH_RING_H
++#define DFLASH_RING_H
++#ifdef __CUDACC__
++#define RING_FN __device__ __forceinline__
++#define RING_BITS(x) __float_as_uint(x)
++#define RING_FROM_BITS(u) __uint_as_float(u)
++#define RING_LDEXP(x, e) ldexpf(x, e)
++#else
++#include <math.h>
++#define RING_FN inline
++RING_FN unsigned ring_bits(float x) { union { float f; unsigned u; } r; r.f = x; return r.u; }
++RING_FN float ring_from_bits(unsigned u) { union { float f; unsigned u; } r; r.u = u; return r.f; }
++#define RING_BITS(x) ring_bits(x)
++#define RING_FROM_BITS(u) ring_from_bits(u)
++#define RING_LDEXP(x, e) ldexp(x, e)
++#endif
++
++#define RING_S 64u
++#define RING_HEADS 8u
++#define RING_DIM 128u
++#define SINK_CODE_BYTES (RING_HEADS * RING_S * RING_DIM)
++#define SINK_SCALE_BYTES (RING_HEADS * RING_S * 4u)
++
++// The width is a power of two from 128 to 1024, so the slot of a position is its low bits.
++RING_FN unsigned ring_code_bytes(unsigned w) { return RING_HEADS * w * RING_DIM; }
++RING_FN unsigned ring_scale_bytes(unsigned w) { return RING_HEADS * w * 4u; }
++// One stream and layer: K codes, K scales, V codes, V scales for the ring, then the same four for the sink.
++RING_FN unsigned ring_bytes(unsigned w) { return 2u * (ring_code_bytes(w) + ring_scale_bytes(w)); }
++RING_FN unsigned ring_block(unsigned w) { return ring_bytes(w) + 2u * (SINK_CODE_BYTES + SINK_SCALE_BYTES); }
++
++// Byte offsets of one stored head row inside its stream and layer block. kv 0 is K, 1 is V.
++RING_FN unsigned ring_base(unsigned kv, bool sink, unsigned w) {
++    return (sink ? ring_bytes(w) : 0u) + kv * (sink ? SINK_CODE_BYTES + SINK_SCALE_BYTES : ring_code_bytes(w) + ring_scale_bytes(w));
++}
++RING_FN unsigned ring_depth(bool sink, unsigned w) { return sink ? RING_S : w; }
++RING_FN unsigned ring_code_at(unsigned kv, bool sink, unsigned head, unsigned row, unsigned w) {
++    return ring_base(kv, sink, w) + (head * ring_depth(sink, w) + row) * RING_DIM;
++}
++RING_FN unsigned ring_scale_at(unsigned kv, bool sink, unsigned head, unsigned row, unsigned w) {
++    return ring_base(kv, sink, w) + (sink ? SINK_CODE_BYTES : ring_code_bytes(w)) + (head * ring_depth(sink, w) + row) * 4u;
++}
++
++#ifdef __CUDACC__
++// One angle per row and pair: quarter turns come off a double, and two polynomials finish below pi/4, so the kernel
++// calls no trigonometric instruction.
++RING_FN float2 ring_angle(float a) {
++    const double quarter = floor((double)a * 0.63661977236758134307553505349006 + 0.5);
++    const double r = ((double)a - quarter * 1.57079632673412561416659747560984) - quarter * 6.077100506506192249323216724293e-11;
++    const float x = (float)r, x2 = x * x;
++    const float ps = fma(x2, fma(x2, fma(x2, fma(x2, -2.5050760253e-08f, 2.7557313707e-06f), -1.9841269829e-04f), 8.3333333333e-03f), -1.6666666667e-01f);
++    const float pc = fma(x2, fma(x2, fma(x2, fma(x2, fma(x2, -1.1359647558e-11f, 2.0875723213e-09f), -2.7557314297e-06f), 2.4801587642e-05f), -1.3888889225e-03f), 4.1666667908e-02f);
++    const float s = fma(x * x2, ps, x);
++    const float c = fma(x2, fma(x2, pc, -0.5f), 1.f);
++    const unsigned turn = (unsigned)(long long)quarter & 3u;
++    const float2 odd = make_float2(-s, c);
++    return turn == 0 ? make_float2(c, s) : turn == 1 ? odd : turn == 2 ? make_float2(-c, -s) : make_float2(s, -c);
++}
++#endif
++
++// FP8 E4M3FN: no infinities, 448 is the largest finite code and both 0x7f and 0xff are NaN.
++RING_FN float ring_e4m3(unsigned code) {
++    const unsigned e = (code >> 3) & 15u, m = code & 7u;
++    if ((code & 127u) == 127u) return RING_FROM_BITS(0x7fc00000u);
++    const float mag = e ? RING_LDEXP(1.0f + m * 0.125f, int(e) - 7) : m * 0.001953125f;
++    return code & 128u ? -mag : mag;
++}
++// Nearest-even FP32 to E4M3FN, saturating at 448. x is finite.
++RING_FN unsigned ring_code(float x) {
++    const unsigned bits = RING_BITS(x), sign = (bits >> 24) & 128u, e = (bits >> 23) & 255u, m = bits & 0x7fffffu;
++    // Below 2^-10, half the smallest step, every value rounds to zero.
++    if (e < 117u) return sign;
++    if (e < 121u) {
++        // Subnormal steps of 2^-9; eight of them are the smallest normal.
++        const unsigned s = 0x800000u | m, shift = 141u - e, mid = 1u << (shift - 1u);
++        unsigned q = s >> shift;
++        const unsigned low = s & ((1u << shift) - 1u);
++        return sign | (q + (low > mid || (low == mid && (q & 1u))));
++    }
++    unsigned q = ((e - 120u) << 3) | (m >> 20);
++    q += (m & 0xfffffu) > 0x80000u || ((m & 0xfffffu) == 0x80000u && (q & 1u));
++    return sign | (q < 0x7eu ? q : 0x7eu);
++}
++// One FP32 scale per head row: the largest magnitude maps to 448. A quiet row keeps unit scale and zero codes.
++RING_FN float ring_scale(float amax) {
++    const float scale = amax / 448.0f;
++    return scale > 1e-12f ? scale : 1.0f;
++}
++#endif
+diff --git a/zig/src/cuda/kernels.zig b/zig/src/cuda/kernels.zig
+index 10b910994..1438e57fe 100644
+--- a/zig/src/cuda/kernels.zig
++++ b/zig/src/cuda/kernels.zig
+@@ -118,6 +118,7 @@ pub const inkling2_rows: []const u8 = if (available) &Blob("fatbin_inkling2_rows
+ pub const inkling2_loop: []const u8 = if (available) &Blob("fatbin_inkling2_loop").bytes else &.{};
+ pub const inkling2_mtp: []const u8 = if (available) &Blob("fatbin_inkling2_mtp").bytes else &.{};
+ pub const inkling2_dflash: []const u8 = if (available) &Blob("fatbin_inkling2_dflash").bytes else &.{};
++pub const inkling2_dflash_ring: []const u8 = if (available) &Blob("fatbin_inkling2_dflash_ring").bytes else &.{};
+ pub const glm_quant: []const u8 = if (available) &Blob("fatbin_glm_quant").bytes else &.{};
+ pub const glm_vision: []const u8 = if (available) &Blob("fatbin_glm_vision").bytes else &.{};
+ pub const glm_mm: []const u8 = if (available) &Blob("fatbin_glm_mm").bytes else &.{};
+diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkling2/mini_backend.zig
+index d5cc5bdfc..5acc35641 100644
+--- a/zig/src/families/inkling2/mini_backend.zig
++++ b/zig/src/families/inkling2/mini_backend.zig
+@@ -671,6 +671,24 @@ pub const Mini = struct {
+         return v[0] != '0';
+     }
+ 
++    const PromptTrim = struct { last_visit_tail0: usize = 0, skip_final_taps: bool = false };
++
++    /// Prompt trim for chunk [at, end): chunks intersecting a ring sink keep all four taps and the full final visit,
++    /// and with a ring of `ring_w` rows the taps run through the `ring_w + 1` rows its finished prompt's first hold reads.
++    fn promptTrimFor(at: usize, end: usize, plen: usize, taps_on: bool, drafter_window: ?usize, ring_w: usize, ring_sink: usize, trim_on: bool) PromptTrim {
++        if (!trim_on or (taps_on and drafter_window == null)) return .{};
++        if (taps_on and at < ring_sink) return .{};
++        var keep_from: usize = end -| 8;
++        if (taps_on) if (drafter_window) |w| {
++            // A ring serves from position plen - 1 - ring_w, one row before where a window of ring_w rows would begin.
++            const need = @max(w, ring_w + 1);
++            keep_from = @max(@min(keep_from, plen -| (need + 8)), at);
++            return .{ .last_visit_tail0 = keep_from - at, .skip_final_taps = end < plen and end <= plen -| need };
++        };
++        keep_from = @max(keep_from, at);
++        return .{ .last_visit_tail0 = keep_from - at, .skip_final_taps = false };
++    }
++
+     /// One chunk from `l.fill`; true once the prompt's last row is in.
+     fn chunk(x: *Mini, s: *Stream, l: *Lane) !bool {
+         const p = s.prompt();
+@@ -684,15 +702,10 @@ pub const Mini = struct {
+         x.m.vision_slot = if (s.images.len > 0) l.slot else null;
+         x.m.vision_p0 = at;
+         defer x.m.vision_slot = null;
+-        if (promptTrimOn() and (!x.m.taps_on or x.m.drafter_window != null)) {
+-            var keep_from: usize = end -| 8;
+-            if (x.m.taps_on) if (x.m.drafter_window) |w| {
+-                keep_from = @min(keep_from, p.len -| (w + 8));
+-            };
+-            keep_from = @max(keep_from, at);
+-            x.m.last_visit_tail0 = keep_from - at;
+-            x.m.skip_final_taps = !done and x.m.taps_on and x.m.drafter_window != null and end <= p.len -| x.m.drafter_window.?;
+-        }
++        const plan = if (x.dflash) |d| d.ring else null;
++        const trim = promptTrimFor(at, end, p.len, x.m.taps_on, x.m.drafter_window, if (plan) |rp| rp.w else 0, if (plan) |rp| rp.sink else 0, promptTrimOn());
++        x.m.last_visit_tail0 = trim.last_visit_tail0;
++        x.m.skip_final_taps = trim.skip_final_taps;
+         defer {
+             x.m.last_visit_tail0 = 0;
+             x.m.skip_final_taps = false;
+@@ -1073,3 +1086,83 @@ test "a slot holds the window in whole 1,024s; a reply past it does not fit" {
+     try std.testing.expect(!fits(32768, 30000, 2769));
+     try std.testing.expect(!fits(32768, 32769, 0));
+ }
++
++test "promptTrimFor preserves all four taps and full final visit on sink-intersecting chunks of 12K+ trimmed prompts" {
++    const ring_live = @import("mini_dflash_ring.zig");
++    const t = std.testing;
++    const p = (try ring_live.plan(512, 64)).?;
++    // 12,288-token prompt with sink=64: chunk 0 [0, 8192) keeps all taps and full final visit; chunk 1 keeps tail.
++    const plen: usize = 12288;
++    const live: usize = plen -| 1 -| p.w;
++    var at: usize = 0;
++    var sink_rows: usize = 0;
++    var tail_rows: usize = 0;
++    while (at < plen) {
++        const end = @min(plen, at + prompt_rows);
++        const trim = Mini.promptTrimFor(at, end, plen, true, dflash.window, p.w, p.sink, true);
++        if (at == 0) {
++            try t.expectEqual(@as(usize, 0), trim.last_visit_tail0);
++            try t.expect(!trim.skip_final_taps);
++        }
++        const take = ring_live.prompt(at, end, p, live);
++        if (take.rows() > 0) {
++            try t.expect(!trim.skip_final_taps);
++            const full_from = at + trim.last_visit_tail0;
++            if (take.head.count > 0) {
++                try t.expect(take.head.start >= full_from);
++                sink_rows += take.head.count;
++            }
++            if (take.tail.count > 0) {
++                try t.expect(take.tail.start >= full_from);
++                tail_rows += take.tail.count;
++            }
++        }
++        at = end;
++    }
++    try t.expectEqual(@as(usize, 64), sink_rows);
++    try t.expectEqual(@as(usize, 512), tail_rows);
++    // 24K+ prompt: chunk 0 keeps sink; middle chunk [8192, 16384) still trims; single-chunk 4K prompt keeps sink.
++    const mid = Mini.promptTrimFor(8192, 16384, 24576, true, dflash.window, p.w, p.sink, true);
++    try t.expect(mid.skip_final_taps);
++    try t.expectEqual(@as(usize, 8184), mid.last_visit_tail0);
++    const short4k = Mini.promptTrimFor(0, 4096, 4096, true, dflash.window, p.w, p.sink, true);
++    try t.expect(!short4k.skip_final_taps);
++    try t.expectEqual(@as(usize, 0), short4k.last_visit_tail0);
++    // Without a sink (sink=0), chunk 0 of a 12K prompt still trims normally.
++    const no_sink = Mini.promptTrimFor(0, 8192, plen, true, dflash.window, 0, 0, true);
++    try t.expect(no_sink.skip_final_taps);
++    try t.expectEqual(@as(usize, 8184), no_sink.last_visit_tail0);
++}
++
++test "promptTrimFor: a full 2,048-row ring keeps the taps of a chunk that ends exactly where its first hold begins" {
++    const ring_live = @import("mini_dflash_ring.zig");
++    const t = std.testing;
++    const p = (try ring_live.plan(2048, 0)).?;
++    // A 10,240-token prompt in 8,192-row chunks: the first hold reads from 10,240 - 1 - 2,048 = 8,191, the last
++    // row of chunk 0, so chunk 0 keeps its taps; a narrower ring trims as the stock window does.
++    const plen: usize = 10240;
++    const first = Mini.promptTrimFor(0, 8192, plen, true, dflash.window, p.w, p.sink, true);
++    try t.expect(!first.skip_final_taps);
++    try t.expectEqual(@as(usize, 8183), first.last_visit_tail0);
++    try t.expect(ring_live.prompt(0, 8192, p, plen -| 1 -| p.w).rows() > 0);
++    const stock = Mini.promptTrimFor(0, 8192, plen, true, dflash.window, 0, 0, true);
++    try t.expect(stock.skip_final_taps);
++    try t.expectEqual(@as(usize, 8184), stock.last_visit_tail0);
++    const narrow = (try ring_live.plan(1024, 64)).?;
++    const same_as_stock = Mini.promptTrimFor(0, 16384, 24576, true, dflash.window, narrow.w, 0, true);
++    try t.expectEqual(Mini.promptTrimFor(0, 16384, 24576, true, dflash.window, 0, 0, true), same_as_stock);
++    // Every chunk whose rows a 2,048-row ring ingests keeps its taps, at any prompt length.
++    for ([_]usize{ 2049, 8192, 10240, 12288, 18448, 24576, 32768 }) |n| {
++        const live: usize = n -| 1 -| p.w;
++        var at: usize = 0;
++        while (at < n) {
++            const end = @min(n, at + prompt_rows);
++            const trim = Mini.promptTrimFor(at, end, n, true, dflash.window, p.w, p.sink, true);
++            if (ring_live.prompt(at, end, p, live).rows() > 0) {
++                try t.expect(!trim.skip_final_taps);
++                try t.expect(at + trim.last_visit_tail0 <= @max(at, live));
++            }
++            at = end;
++        }
++    }
++}
+diff --git a/zig/src/families/inkling2/mini_dflash.zig b/zig/src/families/inkling2/mini_dflash.zig
+index 97cf62721..69386594d 100644
+--- a/zig/src/families/inkling2/mini_dflash.zig
++++ b/zig/src/families/inkling2/mini_dflash.zig
+@@ -275,6 +275,9 @@ const Kernels = struct {
+     }
+ };
+ 
++// The commit-only ring's kernels, from the ring's own image; loaded only when the ring is on.
++const RingKernels = struct { ctx_kv: cuda.Function, attn: cuda.Function, attn_semiar: cuda.Function };
++
+ /// One stream's draft state: its ring, its walk, and (for Semi-AR only) its per-lane commit KV + conv carry state.
+ const Slot = struct {
+     ring: u64,
+@@ -290,6 +293,7 @@ const LaneState = struct {
+     held: u32 = 0,
+     block_used: u32 = block, // block size (8 or 16) used by the last hold pass for this stream
+     anchor: u64 = 0, // the last hold's pending position
++    root: bool = false, // the ring: this sequence's rows began at position 0, so its sink rows are live
+     fetched: bool = false, // the last hold's walk is on the host
+     hdr_loaded: bool = false, // low-sync Semi-AR copied the pass decision header into `walk`
+     walk: [max_walk_words]u32 = @splat(0), // [0..block_used) path, [block_used..2*block_used) chances, [2*block_used..) BV laws
+@@ -408,6 +412,13 @@ pub const Drafter = struct {
+     landing: lanes.draft_tree.Landing = .{},
+     fine_landing: b16.FineLanding = .{},
+     fine_landing_on: bool = false,
++    ring: ?ring_live.Plan = null, // TF_INKLING2_TEMET_RING_W: the FP8 context ring; null: the stock BF16 window
++    ring_k: RingKernels = undefined,
++    ring_mod: ?cuda.Module = null, // the ring's image; the stock DFlash2 image is not touched
++    ring_roots: u64 = 0, // u32 [max_batch]: a stream's rows began at position 0, so its sink is live
++    ring_freq: u64 = 0, // f32 [64]: the rotary frequencies of a 128-wide head
++    ring_phase: u64 = 0, // f32 [w + sink][64]: the cosine and sine of every distance a stored row turns by
++    cat_anchor: u64 = 0, // u8 [max_rows_alloc]: a batched absorb's row is its stream's anchor
+     chances: bool = false,
+     chances_shared: bool = false,
+     vcap: bool = false,
+@@ -429,7 +440,8 @@ pub const Drafter = struct {
+     }
+ 
+     pub fn streamBytes(x: *const Drafter) usize {
+-        return if (x.semiar) laneBytesSemiar() else laneBytes();
++        // The stream's ring is the stock window's bytes, or the ring plan's when the FP8 ring is on.
++        return (if (x.semiar) laneBytesSemiar() else laneBytes()) - ring_bytes + x.ringBytes();
+     }
+ 
+     pub fn backboneMode(x: *const Drafter) []const u8 {
+@@ -521,6 +533,7 @@ pub const Drafter = struct {
+         const env_nvfp4: ?[]const u8 = if (std.c.getenv("TF_INKLING2_DFLASH2_NVFP4")) |v| std.mem.span(v) else null;
+         const env_nvfp4_fc: ?[]const u8 = if (std.c.getenv("TF_INKLING2_DFLASH2_NVFP4_FC")) |v| std.mem.span(v) else null;
+         const env_lowsync: ?[]const u8 = if (std.c.getenv("TF_INKLING2_SEMIAR_LOWSYNC")) |v| std.mem.span(v) else null;
++        const ring_plan = try ring_live.fromEnv();
+         const nvfp4_on = nvfp4_df.nvfp4Enabled(env_nvfp4);
+         const nvfp4_fc_on = nvfp4_df.nvfp4FcEnabled(env_nvfp4, env_nvfp4_fc);
+         const lowsync_on = nvfp4_df.lowSyncEnabled(info.semiar, env_lowsync);
+@@ -577,6 +590,7 @@ pub const Drafter = struct {
+             .block_cap = block_cap,
+             .b16_max_streams = b16_max_streams,
+             .max_rows_alloc = max_rows_alloc,
++            .ring = ring_plan,
+         };
+         errdefer x.deinit();
+         var ck: core.checkpoint.Checkpoint = .{ .gpa = gpa, .io = io };
+@@ -630,11 +644,36 @@ pub const Drafter = struct {
+         x.vcap = x.chances and vcapOn();
+         x.chances_shared = chancesSharedOn() or x.vcap or (x.chances and x.confidence_floor != null);
+         x.suffix_cfg = suffix_mod.Config.fromEnv(@intCast(mm.window_rows - 1));
++        if (x.ring) |p| try x.ringSetup(p);
+         try x.scratch();
+         try x.s.synchronize();
+         return x;
+     }
+ 
++    /// The ring's kernels, its rotary frequencies, and the angles of every distance a stored row turns by.
++    fn ringSetup(x: *Drafter, p: ring_live.Plan) !void {
++        var mod = try cuda.Module.load(x.d, cuda.kernels.inkling2_dflash_ring);
++        errdefer mod.unload();
++        const ring_k: RingKernels = .{
++            .ctx_kv = try mod.function("tf_ink2d_ring_ctx_kv"),
++            .attn = try mod.function("tf_ink2d_ring_attn_part"),
++            .attn_semiar = try mod.function("tf_ink2d_ring_attn_semiar"),
++        };
++        var freq: [ring_live.pairs]f32 = undefined;
++        for (&freq, 0..) |*f, d| f.* = ring_live.frequency(d);
++        x.ring_freq = try x.upload(std.mem.sliceAsBytes(&freq));
++        const words = p.phaseRows() * 2 * ring_live.pairs;
++        const table = try x.gpa.alloc(f32, words);
++        defer x.gpa.free(table);
++        ring_live.phases(p, table);
++        x.ring_phase = try x.upload(std.mem.sliceAsBytes(table));
++        x.ring_k = ring_k;
++        x.ring_mod = mod;
++        std.log.info("Inkling 2 Mini DFlash2: FP8 context ring of {d} rows and {d} sink rows a layer, {d:.2} MB a stream", .{
++            p.w, p.sink, @as(f64, @floatFromInt(p.slotBytes(x.layers.len))) / 1e6,
++        });
++    }
++
+     /// Like `fp8Of`, but keeps an exact all-zero BF16 matrix (e.g., Step-0 zero-init `tok_proj`) as BF16 instead of failing.
+     fn fp8OfAllowZero(x: *Drafter, u: Lane) !Lane {
+         const total: usize = @as(usize, u.npad) * u.k;
+@@ -921,6 +960,10 @@ pub const Drafter = struct {
+         x.cat = try x.alloc(M * row_bytes);
+         x.cat_pos = try x.alloc(M * 8);
+         x.cat_ring = try x.alloc(M * 8);
++        if (x.ring != null) {
++            x.ring_roots = try x.alloc(max_batch * 4);
++            x.cat_anchor = try x.alloc(M);
++        }
+         const semi_s_max = if (x.semiar) x.semiar_policy.maxCommitStreams(max_batch) else 0;
+         if (x.semiar) {
+             x.mask_emb = try x.alloc(H * 2);
+@@ -999,6 +1042,7 @@ pub const Drafter = struct {
+         if (x.hot_host.len != 0) x.gpa.free(x.hot_host);
+         x.k.mtp.unload();
+         x.k.mod.unload();
++        if (x.ring_mod) |*m| m.unload();
+         x.gpa.destroy(x);
+     }
+ 
+@@ -1013,7 +1057,7 @@ pub const Drafter = struct {
+     pub fn reserve(x: *Drafter, streams: u32) !void {
+         const walk_blk = if (x.semiar) semiar_max_block else x.block_cap;
+         while (x.slots.items.len < streams) {
+-            const ring = try x.slotAlloc(ring_bytes);
++            const ring = try x.slotAlloc(x.ringBytes());
+             const walk = try x.slotAlloc(walkWords(walk_blk) * 4);
+             const semi_state = if (x.semiar) try x.slotAlloc(semiar.state_bytes) else 0;
+             try x.slots.append(x.gpa, .{ .ring = ring, .walk = walk, .semi_state = semi_state });
+@@ -1297,9 +1341,55 @@ pub const Drafter = struct {
+         try go(x.k.norm, x.s, .{ .x = @intCast(rows) }, 256, &a);
+     }
+ 
++    /// The ring's per-stream flags: a stream whose rows began at position 0 reads its sink.
++    fn uploadRoots(x: *Drafter, roots: []const u32) !void {
++        if (x.ring != null) try cuda.copy_source.enqueue(x.d, x.ring_roots, std.mem.sliceAsBytes(roots), x.s);
++    }
++
++    /// A block's rows attend to its streams' context in CH chunks, then the chunks merge: the BF16 window or the ring.
++    fn attention(x: *Drafter, streams: usize, layer: usize, rows: usize, committed: bool, past: i32, save: i32) !void {
++        const scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
++        var a: cuda.Args = .{};
++        for ([_]u64{ x.q, x.kb, x.vb, x.rings, x.starts, x.froms }) |v| a.add(v);
++        if (x.ring) |p| {
++            a.add(x.ring_roots);
++            if (committed) a.add(x.semi_states);
++            a.add(@as(i32, @intCast(layer)));
++            a.add(@as(i32, @intCast(x.layers.len)));
++            if (!committed) a.add(@as(i32, @intCast(rows)));
++            a.add(scale);
++            for ([_]u64{ x.pm, x.pl, x.pacc }) |v| a.add(v);
++            if (committed) {
++                a.add(past);
++                a.add(save);
++            }
++            a.add(@as(i32, @intCast(p.w)));
++            a.add(@as(i32, @intCast(p.layerBytes())));
++            a.add(@as(i32, @intCast(p.sink)));
++            a.add(x.ring_phase);
++            a.add(x.ring_freq);
++            const one = if (committed) x.ring_k.attn_semiar else x.ring_k.attn;
++            try go(one, x.s, .{ .x = @intCast(streams), .y = kv_heads, .z = attn_chunks }, @intCast(rows * 32), &a);
++        } else {
++            if (committed) a.add(x.semi_states);
++            a.add(@as(i32, @intCast(layer)));
++            a.add(scale);
++            for ([_]u64{ x.pm, x.pl, x.pacc }) |v| a.add(v);
++            const one = if (committed) x.k.attn_part_semiar else if (sharedAttnOn()) x.k.attn_part_sh else x.k.attn_part;
++            if (committed) {
++                a.add(past);
++                a.add(save);
++            } else a.add(@as(i32, @intCast(rows)));
++            try go(one, x.s, .{ .x = @intCast(streams), .y = kv_heads, .z = attn_chunks }, @intCast(rows * 32), &a);
++        }
++        var b: cuda.Args = .{};
++        for ([_]u64{ x.pm, x.pl, x.pacc, x.att }) |v| b.add(v);
++        try go(x.k.attn_merge, x.s, .{ .x = @intCast(streams * rows), .y = q_heads }, head_dim, &b);
++    }
++
+     /// `n` committed rows of features (bf16 [n][4][H]) at positions pos0.. into `ring`: fc, the hidden norm, each
+-    /// layer's k (normed, rotated) and v.
+-    fn ingest(x: *Drafter, ring: u64, features: u64, pos0: u64, n: usize) !void {
++    /// layer's k (normed, rotated) and v; with the ring FP8 rows, the last one also the anchor when `anchor`.
++    fn ingest(x: *Drafter, ring: u64, features: u64, pos0: u64, n: usize, anchor: bool) !void {
+         try x.mm_(features, taps.len * H, n, x.fc, x.c1);
+         try x.normRows(x.c1, x.hnorm, x.ctx, n);
+         for (x.layers, 0..) |l, li| {
+@@ -1307,6 +1397,23 @@ pub const Drafter = struct {
+             var b: cuda.Args = .{};
+             b.add(x.ckv);
+             b.add(l.k_norm);
++            if (x.ring) |p| {
++                b.add(@as(u64, 0));
++                b.add(@as(u64, 0));
++                b.add(@as(u64, 0));
++                b.add(@as(i64, @intCast(pos0)));
++                b.add(ring);
++                b.add(@as(i32, @intFromBool(anchor)));
++                b.add(@as(i32, @intCast(li)));
++                b.add(@as(i32, @intCast(x.layers.len)));
++                b.add(@as(i32, @intCast(p.w)));
++                b.add(@as(i32, @intCast(p.layerBytes())));
++                b.add(@as(i32, @intCast(p.sink)));
++                b.add(eps);
++                b.add(x.ring_freq);
++                try go(x.ring_k.ctx_kv, x.s, .{ .x = @intCast(n), .y = kv_heads }, 64, &b);
++                continue;
++            }
+             b.add(@as(i64, @intCast(pos0)));
+             b.add(ring);
+             b.add(@as(i32, @intCast(li)));
+@@ -1328,6 +1435,23 @@ pub const Drafter = struct {
+             var b: cuda.Args = .{};
+             b.add(x.ckv);
+             b.add(l.k_norm);
++            if (x.ring) |p| {
++                b.add(x.cat_pos);
++                b.add(x.cat_ring);
++                b.add(x.cat_anchor);
++                b.add(@as(i64, 0));
++                b.add(@as(u64, 0));
++                b.add(@as(i32, 0));
++                b.add(@as(i32, @intCast(li)));
++                b.add(@as(i32, @intCast(x.layers.len)));
++                b.add(@as(i32, @intCast(p.w)));
++                b.add(@as(i32, @intCast(p.layerBytes())));
++                b.add(@as(i32, @intCast(p.sink)));
++                b.add(eps);
++                b.add(x.ring_freq);
++                try go(x.ring_k.ctx_kv, x.s, .{ .x = @intCast(n), .y = kv_heads }, 64, &b);
++                continue;
++            }
+             b.add(x.cat_pos);
+             b.add(x.cat_ring);
+             b.add(@as(i32, @intCast(li)));
+@@ -1337,6 +1461,11 @@ pub const Drafter = struct {
+         }
+     }
+ 
++    fn ringBytes(x: *const Drafter) usize {
++        if (x.ring) |p| return p.slotBytes(x.layers.len);
++        return x.layers.len * (ring_bytes / layers_n);
++    }
++
+     fn absorbFn(ptr: *anyopaque, items: []const dr.Absorb) anyerror!void {
+         const x = self(ptr);
+         if (x.semi_pending_n > 0) {
+@@ -1365,23 +1494,27 @@ pub const Drafter = struct {
+             if (tot == 0 or tot > x.max_rows_alloc) break :blk;
+             var pos_h: [max_rows_cap]i64 = undefined;
+             var ring_h: [max_rows_cap]u64 = undefined;
++            var last_h: [max_rows_cap]u8 = undefined;
+             var off: usize = 0;
+             for (items) |item| {
+                 const l = x.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
+                 const f = item.features;
+                 if (f.rows == 0) continue;
+                 if (x.chances or x.suffix_cfg.enabled) x.observe(l, item);
+-                if (item.start > l.end or l.end == 0) l.from = item.start;
++                if (item.start > l.end or l.end == 0) {
++                    l.root = item.start == 0;
++                }
+                 const sl = &x.slots.items[l.slot];
+                 const n: usize = f.rows;
+                 try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(x.cat + off * row_bytes, f.buffer + f.offset, n * row_bytes, x.s.handle), "cuMemcpyDtoDAsync");
+                 for (0..n) |r| {
+                     pos_h[off + r] = @intCast(item.start + r);
+                     ring_h[off + r] = sl.ring;
++                    last_h[off + r] = @intFromBool(r + 1 == n);
+                 }
+                 off += n;
+                 const item_end = item.start + f.rows;
+-                l.from = ring_live.retainedFrom(l.from, l.end, item.start, item_end, window);
++                l.from = ring_live.retainedFrom(l.from, l.end, item.start, item_end, if (x.ring) |p| p.w else window);
+                 l.end = item_end;
+                 l.held = 0;
+                 l.fetched = false;
+@@ -1394,6 +1527,7 @@ pub const Drafter = struct {
+             if (off > 0) {
+                 try cuda.copy_source.enqueue(x.d, x.cat_pos, std.mem.sliceAsBytes(pos_h[0..off]), x.s);
+                 try cuda.copy_source.enqueue(x.d, x.cat_ring, std.mem.sliceAsBytes(ring_h[0..off]), x.s);
++                if (x.ring != null) try cuda.copy_source.enqueue(x.d, x.cat_anchor, last_h[0..off], x.s);
+                 try x.ingestBatch(off);
+                 traced_rows = off;
+             }
+@@ -1412,6 +1546,34 @@ pub const Drafter = struct {
+                 const plen = item.stream.prompt().len;
+                 const live_from: u64 = plen -| window;
+                 const item_end = item.start + f.rows;
++                if (x.ring) |p| {
++                    // The ring's prompt rows: the sink's head, then the rows the finished prompt's first hold reads.
++                    const live: u64 = plen -| 1 -| p.w;
++                    const start: usize = @intCast(item.start);
++                    const take = ring_live.prompt(start, @intCast(item_end), p, @intCast(live));
++                    const first = item.start > l.end or l.end == 0;
++                    if (first) l.root = item.start == 0;
++                    if (take.rows() > 0) {
++                        l.from = if (first) @max(item.start, live) else @max(l.from, live);
++                        const base = f.buffer + f.offset;
++                        const slot_ring = x.slots.items[l.slot].ring;
++                        if (take.head.count > 0) try x.ingest(slot_ring, base + (take.head.start - start) * row_bytes, @intCast(take.head.start), take.head.count, false);
++                        if (take.tail.count > 0) try x.ingest(slot_ring, base + (take.tail.start - start) * row_bytes, @intCast(take.tail.start), take.tail.count, true);
++                        traced_rows += take.rows();
++                    } else {
++                        l.from = @max(l.from, item_end);
++                    }
++                    l.from = @max(l.from, ring_live.retainedFrom(l.from, l.end, item.start, item_end, p.w));
++                    l.end = item_end;
++                    l.held = 0;
++                    l.fetched = false;
++                    l.hdr_loaded = false;
++                    l.suffix_synced = false;
++                    l.suffix_hit = false;
++                    l.suffix_wide = false;
++                    l.suffix_spliced = false;
++                    continue;
++                }
+                 if (item_end <= live_from) {
+                     l.from = @max(l.from, item_end);
+                     l.end = item_end;
+@@ -1427,9 +1589,12 @@ pub const Drafter = struct {
+                 const want_start = @max(item.start, live_from);
+                 const skip: usize = @intCast(want_start - item.start);
+                 const n: usize = f.rows - skip;
+-                if (item.start > l.end or l.end == 0) l.from = want_start else l.from = @max(l.from, live_from);
++                if (item.start > l.end or l.end == 0) {
++                    l.from = want_start;
++                    l.root = item.start == 0;
++                } else l.from = @max(l.from, live_from);
+                 const sl = &x.slots.items[l.slot];
+-                try x.ingest(sl.ring, f.buffer + f.offset + skip * row_bytes, want_start, n);
++                try x.ingest(sl.ring, f.buffer + f.offset + skip * row_bytes, want_start, n, true);
+                 traced_rows += n;
+                 l.from = @max(l.from, ring_live.retainedFrom(l.from, l.end, item.start, item_end, window));
+                 l.end = item_end;
+@@ -1442,16 +1607,28 @@ pub const Drafter = struct {
+                 l.suffix_spliced = false;
+                 continue;
+             }
+-            if (item.start > l.end or l.end == 0) l.from = item.start; // a gap (a resumed prompt): attend from here
++            if (item.start > l.end or l.end == 0) {
++                l.root = item.start == 0;
++            }
+             const sl = &x.slots.items[l.slot];
+-            // only the last window of rows can be attended to: earlier ones would be overwritten in the ring
+-            const skip: usize = @as(usize, f.rows) -| window;
+-            const n: usize = f.rows - skip;
+             any_prompt = any_prompt or item.prompt;
+-            try x.ingest(sl.ring, f.buffer + f.offset + skip * row_bytes, item.start + skip, n);
+-            traced_rows += n;
+             const item_end = item.start + f.rows;
+-            l.from = ring_live.retainedFrom(l.from, l.end, item.start, item_end, window);
++            if (x.ring) |p| {
++                // A prompt's sink head and its newest rows, or every absorbed row; the last row is the stream's anchor.
++                const start: usize = @intCast(item.start);
++                const take = ring_live.prompt(start, start + f.rows, p, null);
++                const base = f.buffer + f.offset;
++                if (take.head.count > 0) try x.ingest(sl.ring, base + (take.head.start - start) * row_bytes, @intCast(take.head.start), take.head.count, false);
++                if (take.tail.count > 0) try x.ingest(sl.ring, base + (take.tail.start - start) * row_bytes, @intCast(take.tail.start), take.tail.count, true);
++                traced_rows += take.rows();
++            } else {
++                // only the last window of rows can be attended to: earlier ones would be overwritten in the ring
++                const skip: usize = @as(usize, f.rows) -| window;
++                const n: usize = f.rows - skip;
++                try x.ingest(sl.ring, f.buffer + f.offset + skip * row_bytes, item.start + skip, n, true);
++                traced_rows += n;
++            }
++            l.from = ring_live.retainedFrom(l.from, l.end, item.start, item_end, if (x.ring) |p| p.w else window);
+             l.end = item_end; // rows past a rewound end are rewritten in place
+             l.held = 0;
+             l.fetched = false;
+@@ -1514,19 +1691,7 @@ pub const Drafter = struct {
+                 for ([_]u64{ x.q, x.kb, x.vb }) |v| a.add(v);
+                 try go(x.k.block_qkv, x.s, .{ .x = @intCast(M), .y = q_heads + kv_heads }, 64, &a);
+             }
+-            {
+-                var a: cuda.Args = .{};
+-                for ([_]u64{ x.q, x.kb, x.vb, x.rings, x.starts, x.froms }) |v| a.add(v);
+-                a.add(@as(i32, @intCast(li)));
+-                a.add(@as(f32, 1.0 / @sqrt(@as(f32, head_dim))));
+-                for ([_]u64{ x.pm, x.pl, x.pacc }) |v| a.add(v);
+-                a.add(@as(i32, @intCast(cur_block)));
+-                const attn_fn = if (sharedAttnOn()) x.k.attn_part_sh else x.k.attn_part;
+-                try go(attn_fn, x.s, .{ .x = @intCast(S), .y = kv_heads, .z = attn_chunks }, @intCast(cur_block * 32), &a);
+-                var b: cuda.Args = .{};
+-                for ([_]u64{ x.pm, x.pl, x.pacc, x.att }) |v| b.add(v);
+-                try go(x.k.attn_merge, x.s, .{ .x = @intCast(M), .y = q_heads }, head_dim, &b);
+-            }
++            try x.attention(S, li, cur_block, false, 0, 0);
+             try x.mm_(x.att, q_width, M, l.o, x.a);
+             try x.conv(x.a, 1, l.a_base + 2 * H * 2, x.x, true, M, cur_block);
+             // the MLP, wrapped in the MLP conv
+@@ -1712,19 +1877,7 @@ pub const Drafter = struct {
+                 for ([_]u64{ x.q, x.kb, x.vb }) |v| a.add(v);
+                 try go(x.k.block_qkv, x.s, .{ .x = @intCast(M), .y = q_heads + kv_heads }, 64, &a);
+             }
+-            {
+-                var a: cuda.Args = .{};
+-                for ([_]u64{ x.q, x.kb, x.vb, x.rings, x.starts, x.froms }) |v| a.add(v);
+-                a.add(@as(i32, @intCast(li)));
+-                a.add(@as(f32, 1.0 / @sqrt(@as(f32, head_dim))));
+-                for ([_]u64{ x.pm, x.pl, x.pacc }) |v| a.add(v);
+-                a.add(@as(i32, block));
+-                const attn_fn = if (sharedAttnOn()) x.k.attn_part_sh else x.k.attn_part;
+-                try go(attn_fn, x.s, .{ .x = @intCast(S), .y = kv_heads, .z = attn_chunks }, block * 32, &a);
+-                var b: cuda.Args = .{};
+-                for ([_]u64{ x.pm, x.pl, x.pacc, x.att }) |v| b.add(v);
+-                try go(x.k.attn_merge, x.s, .{ .x = @intCast(M), .y = q_heads }, head_dim, &b);
+-            }
++            try x.attention(S, li, block, false, 0, 0);
+             try x.mm_(x.att, q_width, M, l.o, x.a);
+             try x.conv(x.a, 1, l.a_base + 2 * H * 2, x.x, true, M, block);
+             try x.normRows(x.x, l.post_norm, x.y, M);
+@@ -1825,19 +1978,7 @@ pub const Drafter = struct {
+                 for ([_]u64{ x.q, x.kb, x.vb }) |v| a.add(v);
+                 try go(x.k.block_qkv, x.s, .{ .x = @intCast(M), .y = q_heads + kv_heads }, 64, &a);
+             }
+-            {
+-                var a: cuda.Args = .{};
+-                for ([_]u64{ x.q, x.kb, x.vb, x.rings, x.starts, x.froms, x.semi_states }) |v| a.add(v);
+-                a.add(@as(i32, @intCast(li)));
+-                a.add(@as(f32, 1.0 / @sqrt(@as(f32, head_dim))));
+-                for ([_]u64{ x.pm, x.pl, x.pacc }) |v| a.add(v);
+-                a.add(past_commit);
+-                a.add(save_commit);
+-                try go(x.k.attn_part_semiar, x.s, .{ .x = @intCast(S), .y = kv_heads, .z = attn_chunks }, 16 * 32, &a);
+-                var b: cuda.Args = .{};
+-                for ([_]u64{ x.pm, x.pl, x.pacc, x.att }) |v| b.add(v);
+-                try go(x.k.attn_merge, x.s, .{ .x = @intCast(M), .y = q_heads }, head_dim, &b);
+-            }
++            try x.attention(S, li, 2 * block, true, past_commit, save_commit);
+             try x.mm_(x.att, q_width, M, l.o, x.a);
+             try x.convCarry(x.a, 1, l.a_base + 2 * H * 2, x.x, true, M, li, 1, conv_in_buf, conv_out_buf);
+             try x.normRows(x.x, l.post_norm, x.y, M);
+@@ -1963,6 +2104,7 @@ pub const Drafter = struct {
+         var rings: [max_batch]u64 = undefined;
+         var starts: [max_batch]i64 = undefined;
+         var froms: [max_batch]i64 = undefined;
++        var roots: [max_batch]u32 = undefined;
+         var walks: [max_batch]u64 = undefined;
+         var states: [max_batch]*LaneState = undefined;
+         var depths: [max_batch]u32 = undefined;
+@@ -1985,6 +2127,7 @@ pub const Drafter = struct {
+             rings[s] = sl.ring;
+             starts[s] = @intCast(anchor);
+             froms[s] = @intCast(l.from);
++            roots[s] = @intFromBool(l.root);
+             walks[s] = sl.walk;
+             states[s] = l;
+             l.anchor = anchor;
+@@ -2030,6 +2173,7 @@ pub const Drafter = struct {
+             if (keyed) try cuda.copy_source.enqueue(x.d, x.keys, std.mem.sliceAsBytes(keys[0..S]), x.s);
+         }
+         x.synced = false;
++        try x.uploadRoots(roots[0..S]);
+         try x.launchSemiarPass0(S, keyed);
+ 
+         var act1: [max_batch]usize = undefined;
+@@ -2084,6 +2228,7 @@ pub const Drafter = struct {
+             var r_act: [max_batch]u64 = undefined;
+             var st_act: [max_batch]i64 = undefined;
+             var fr_act: [max_batch]i64 = undefined;
++            var rt_act: [max_batch]u32 = undefined;
+             var wk_act: [max_batch]u64 = undefined;
+             var ss_act: [max_batch]u64 = undefined;
+             var k_act: [max_batch]DraftKey = @splat(.{ .seed = 0, .inv_t = 0, .pos = 0 });
+@@ -2099,6 +2244,7 @@ pub const Drafter = struct {
+                 r_act[idx] = sl.ring;
+                 st_act[idx] = @intCast(l.anchor);
+                 fr_act[idx] = @intCast(l.from);
++                rt_act[idx] = @intFromBool(l.root);
+                 wk_act[idx] = sl.walk;
+                 ss_act[idx] = sl.semi_state;
+                 k_act[idx] = keys[orig];
+@@ -2113,6 +2259,7 @@ pub const Drafter = struct {
+                     try x.pinUpload(x.rings, L.rings_off, std.mem.sliceAsBytes(r_act[0..s1]));
+                     try x.pinUpload(x.starts, L.starts_off, std.mem.sliceAsBytes(st_act[0..s1]));
+                     try x.pinUpload(x.froms, L.froms_off, std.mem.sliceAsBytes(fr_act[0..s1]));
++                    try x.uploadRoots(rt_act[0..s1]);
+                     try x.pinUpload(x.walks, L.walks_off, std.mem.sliceAsBytes(wk_act[0..s1]));
+                     keys_on_gpu = false;
+                 }
+@@ -2126,6 +2273,7 @@ pub const Drafter = struct {
+                 try cuda.copy_source.enqueue(x.d, x.rings, std.mem.sliceAsBytes(r_act[0..s1]), x.s);
+                 try cuda.copy_source.enqueue(x.d, x.starts, std.mem.sliceAsBytes(st_act[0..s1]), x.s);
+                 try cuda.copy_source.enqueue(x.d, x.froms, std.mem.sliceAsBytes(fr_act[0..s1]), x.s);
++                try x.uploadRoots(rt_act[0..s1]);
+                 try cuda.copy_source.enqueue(x.d, x.walks, std.mem.sliceAsBytes(wk_act[0..s1]), x.s);
+                 try cuda.copy_source.enqueue(x.d, x.semi_states, std.mem.sliceAsBytes(ss_act[0..s1]), x.s);
+                 if (keyed1) try cuda.copy_source.enqueue(x.d, x.keys, std.mem.sliceAsBytes(k_act[0..s1]), x.s);
+@@ -2205,6 +2353,7 @@ pub const Drafter = struct {
+                         r_act[idx] = sl.ring;
+                         st_act[idx] = @intCast(l.anchor);
+                         fr_act[idx] = @intCast(l.from);
++                        rt_act[idx] = @intFromBool(l.root);
+                         wk_act[idx] = sl.walk;
+                         ss_act[idx] = sl.semi_state;
+                         k_act[idx] = keys[orig];
+@@ -2218,6 +2367,7 @@ pub const Drafter = struct {
+                             try x.pinUpload(x.rings, L.rings_off, std.mem.sliceAsBytes(r_act[0..s2]));
+                             try x.pinUpload(x.starts, L.starts_off, std.mem.sliceAsBytes(st_act[0..s2]));
+                             try x.pinUpload(x.froms, L.froms_off, std.mem.sliceAsBytes(fr_act[0..s2]));
++                            try x.uploadRoots(rt_act[0..s2]);
+                             try x.pinUpload(x.walks, L.walks_off, std.mem.sliceAsBytes(wk_act[0..s2]));
+                             try x.pinUpload(x.semi_states, L.states_off, std.mem.sliceAsBytes(ss_act[0..s2]));
+                             keys_on_gpu = false;
+@@ -2232,6 +2382,7 @@ pub const Drafter = struct {
+                         try cuda.copy_source.enqueue(x.d, x.rings, std.mem.sliceAsBytes(r_act[0..s2]), x.s);
+                         try cuda.copy_source.enqueue(x.d, x.starts, std.mem.sliceAsBytes(st_act[0..s2]), x.s);
+                         try cuda.copy_source.enqueue(x.d, x.froms, std.mem.sliceAsBytes(fr_act[0..s2]), x.s);
++                        try x.uploadRoots(rt_act[0..s2]);
+                         try cuda.copy_source.enqueue(x.d, x.walks, std.mem.sliceAsBytes(wk_act[0..s2]), x.s);
+                         try cuda.copy_source.enqueue(x.d, x.semi_states, std.mem.sliceAsBytes(ss_act[0..s2]), x.s);
+                         if (keyed2) try cuda.copy_source.enqueue(x.d, x.keys, std.mem.sliceAsBytes(k_act[0..s2]), x.s);
+@@ -2280,6 +2431,7 @@ pub const Drafter = struct {
+         var rings: [max_batch]u64 = undefined;
+         var starts: [max_batch]i64 = undefined;
+         var froms: [max_batch]i64 = undefined;
++        var roots: [max_batch]u32 = undefined;
+         var walks: [max_batch]u64 = undefined;
+         var states: [max_batch]*LaneState = undefined;
+         var depths: [max_batch]u32 = undefined;
+@@ -2300,6 +2452,7 @@ pub const Drafter = struct {
+             rings[s] = sl.ring;
+             starts[s] = @intCast(anchor);
+             froms[s] = @intCast(l.from);
++            roots[s] = @intFromBool(l.root);
+             walks[s] = sl.walk;
+             states[s] = l;
+             depths[s] = @min(item.depth, cur_depth);
+@@ -2331,6 +2484,7 @@ pub const Drafter = struct {
+         try cuda.copy_source.enqueue(x.d, x.rings, std.mem.sliceAsBytes(rings[0..S]), x.s);
+         try cuda.copy_source.enqueue(x.d, x.starts, std.mem.sliceAsBytes(starts[0..S]), x.s);
+         try cuda.copy_source.enqueue(x.d, x.froms, std.mem.sliceAsBytes(froms[0..S]), x.s);
++        try x.uploadRoots(roots[0..S]);
+         try cuda.copy_source.enqueue(x.d, x.walks, std.mem.sliceAsBytes(walks[0..S]), x.s);
+         if (keyed) try cuda.copy_source.enqueue(x.d, x.keys, std.mem.sliceAsBytes(keys[0..S]), x.s);
+         x.synced = false;
+@@ -2400,6 +2554,7 @@ fn top16RadixOn() bool {
+ }
+ 
+ test "a ring holds a window of every layer's K and V" {
++    _ = ring_live;
+     try std.testing.expectEqual(@as(usize, 5 * 2 * 2048 * 1024 * 2), ring_bytes);
+     try std.testing.expectEqual(@as(usize, 576), dyn_width);
+     try std.testing.expectEqual(@as(usize, 4 * 2304 * 2), row_bytes);
+diff --git a/zig/src/families/inkling2/mini_dflash_ring.zig b/zig/src/families/inkling2/mini_dflash_ring.zig
+index 675bd1d08..041d82a06 100644
+--- a/zig/src/families/inkling2/mini_dflash_ring.zig
++++ b/zig/src/families/inkling2/mini_dflash_ring.zig
+@@ -1,5 +1,159 @@
+-//! The DFlash2 drafter's context ring: the lowest committed position a stream's hold may still read.
++//! The DFlash2 drafter's live commit-only ring: the rows an absorb projects and the rows a hold walks.
+ const std = @import("std");
++const sys = @import("sys");
++/// The ring's byte layout, the same as `dflash_ring.cuh`, which its CUDA kernels include.
++const layout = struct {
++    pub const widths = [_]usize{ 128, 256, 512, 1024 };
++    pub const s: usize = 64;
++    pub const heads: usize = 8;
++    pub const dim: usize = 128;
++    const sink_code_bytes: usize = heads * s * dim;
++    const sink_scale_bytes: usize = heads * s * 4;
++
++    /// The ring's width is a power of two from 128 to 1024.
++    pub fn widthOk(w: usize) bool {
++        return w == 128 or w == 256 or w == 512 or w == 1024;
++    }
++
++    pub fn codeBytes(w: usize) usize {
++        return heads * w * dim;
++    }
++
++    pub fn scaleBytes(w: usize) usize {
++        return heads * w * 4;
++    }
++
++    /// One stream and layer: K codes, K scales, V codes, V scales for the ring.
++    pub fn ringBytes(w: usize) usize {
++        return 2 * codeBytes(w) + 2 * scaleBytes(w);
++    }
++
++    /// The ring's rows, then the same four for the sink.
++    pub fn blockBytes(w: usize) usize {
++        return ringBytes(w) + 2 * sink_code_bytes + 2 * sink_scale_bytes;
++    }
++};
++
++/// A layer's key or value row of its eight heads, in BF16.
++pub const kv_width: usize = layout.heads * layout.dim;
++/// A layer's anchor row: its normed key, rotated at its position, then its value.
++pub const anchor_bytes: usize = 2 * kv_width * 2;
++pub const pairs: usize = layout.dim / 2;
++pub const width_setting = "TF_INKLING2_TEMET_RING_W";
++pub const sink_setting = "TF_INKLING2_TEMET_RING_SINK";
++
++pub const Plan = struct {
++    w: usize,
++    sink: usize,
++
++    /// A layer's stored rows: the ring's codes and scales, and the sink's when the sink is kept.
++    pub fn layerBytes(p: Plan) usize {
++        return if (p.sink != 0) layout.blockBytes(p.w) else layout.ringBytes(p.w);
++    }
++
++    /// A stream's ring: every layer's block, then every layer's anchor row.
++    pub fn slotBytes(p: Plan, layers: usize) usize {
++        return layers * (p.layerBytes() + anchor_bytes);
++    }
++
++    /// The distances a stored row can sit at: 1 behind the block's first position to `w + sink`.
++    pub fn phaseRows(p: Plan) usize {
++        return p.w + p.sink;
++    }
++};
++
++pub const full_width: usize = 2048;
++pub const PlanError = error{ UnsupportedDFlash2Config, DFlash2RingFullWindowExcludesSink };
++
++/// `null` keeps stock BF16. Widths 128..1024 take the 64-row sink or none; full width 2048 excludes the sink.
++pub fn plan(w: u32, kept: u32) PlanError!?Plan {
++    if (w == full_width) {
++        if (kept != 0) return error.DFlash2RingFullWindowExcludesSink;
++        return .{ .w = full_width, .sink = 0 };
++    }
++    if (!layout.widthOk(w)) {
++        if (w == 0 and kept == 0) return null;
++        return error.UnsupportedDFlash2Config;
++    }
++    if (kept != 0 and kept != layout.s) return error.UnsupportedDFlash2Config;
++    return .{ .w = w, .sink = kept };
++}
++
++/// The two settings of the process, refused by name when malformed.
++pub fn fromEnv() !?Plan {
++    const w = try sys.environment.read(u32, width_setting, 0);
++    const kept = try sys.environment.read(u32, sink_setting, 0);
++    return plan(w, kept);
++}
++
++/// The 64 rotary frequencies of a 128-wide head at theta 10000: `10000^(-d/64)`.
++pub fn frequency(d: usize) f32 {
++    return @floatCast(std.math.pow(f64, 10000.0, -@as(f64, @floatFromInt(d)) / @as(f64, pairs)));
++}
++
++/// Cosine and sine of every stored row's angle, as FP32 of the FP64 values: row `i` sits `i + 1` behind the block.
++pub fn phases(p: Plan, out: []f32) void {
++    std.debug.assert(out.len == p.phaseRows() * layout.dim);
++    for (0..p.phaseRows()) |i| {
++        for (0..pairs) |d| {
++            const angle = -@as(f64, @floatFromInt(i + 1)) * frequency(d);
++            out[i * layout.dim + 2 * d] = @floatCast(@cos(angle));
++            out[i * layout.dim + 2 * d + 1] = @floatCast(@sin(angle));
++        }
++    }
++}
++
++/// The rows a hold walks at a frontier: `c` committed positions from `from`, with the sink live only when `root`.
++pub const Walk = struct {
++    c: usize,
++    lc: usize,
++    sink: usize,
++
++    /// Ring rows the walk stores: the newest committed position is the anchor, which the walk takes exact.
++    pub fn ringRows(w: Walk) usize {
++        return w.lc - @intFromBool(w.lc > 0);
++    }
++
++    /// The sink's rows and the ring's.
++    pub fn stored(w: Walk) usize {
++        return w.sink + w.ringRows();
++    }
++
++    pub fn hasAnchor(w: Walk) bool {
++        return w.lc > 0;
++    }
++
++    /// Every key a block row sees: the stored rows, the anchor, earlier passes' committed blocks, then the block.
++    pub fn total(w: Walk, past: usize, block: usize) usize {
++        return w.stored() + @intFromBool(w.hasAnchor()) + past + block;
++    }
++
++    /// The committed position of stored row `i`, or null past the stored rows.
++    pub fn position(w: Walk, i: usize) ?usize {
++        if (i < w.sink) return i;
++        const r = i - w.sink;
++        return if (r < w.ringRows()) w.c - w.lc + r else null;
++    }
++
++    /// How far behind the block's first position stored row `i` turns: a ring row exactly, a sink row one block below.
++    pub fn distance(w: Walk, i: usize) ?i64 {
++        if (i < w.sink) return @as(i64, @intCast(i)) - @as(i64, @intCast(w.lc + w.sink));
++        const r = i - w.sink;
++        return if (r < w.ringRows()) @as(i64, @intCast(r)) - @as(i64, @intCast(w.lc)) else null;
++    }
++
++    /// The phase table's row of stored row `i`: the distance it turns by, less one.
++    pub fn phaseRow(w: Walk, i: usize) ?usize {
++        const far = w.distance(i) orelse return null;
++        return @intCast(-far - 1);
++    }
++};
++
++/// The walk at frontier (`c`, `from`): the newest `w` positions inside the sequence, and the sink rows outside them.
++pub fn walk(c: usize, from: usize, root: bool, p: Plan) Walk {
++    const lc = @min(@min(c, p.w), c -| from);
++    return .{ .c = c, .lc = lc, .sink = if (root) @min(p.sink, c - lc) else 0 };
++}
+ 
+ /// The lowest position still intact in a ring of `cap` slots after absorbing [start, end) onto [from, prev_end).
+ /// A first absorb, or one after a gap, starts at `start`. Otherwise the rows an earlier range had already overwritten
+@@ -12,6 +166,338 @@ pub fn retainedFrom(from: u64, prev_end: u64, start: u64, end: u64, cap: u64) u6
+     return @max(base, high -| cap);
+ }
+ 
++pub const Span = struct { start: usize, count: usize };
++
++/// The prompt rows one absorb projects: the sink's head, then the tail whose last row is the stream's anchor.
++pub const Ingest = struct {
++    head: Span,
++    tail: Span,
++
++    pub fn rows(i: Ingest) usize {
++        return i.head.count + i.tail.count;
++    }
++
++    /// The anchor is the tail's last row; an absorb that projects no tail leaves the anchor it found.
++    pub fn anchor(i: Ingest) bool {
++        return i.tail.count > 0;
++    }
++};
++
++/// The rows of prompt rows [start, end) an absorb projects: the sink's head, then the newest `w` rows of the prompt.
++pub fn prompt(start: usize, end: usize, p: Plan, live: ?usize) Ingest {
++    var tail_start = @max(start, end -| p.w);
++    // `live` is the first row the finished prompt's first hold reads (the prompt trim); null: each absorb's own tail.
++    if (live) |first| tail_start = @max(tail_start, @min(first, end));
++    // The head holds the sink's rows the tail does not: no launch spans a ring's width, so no two rows share a slot.
++    const head_end = @min(@min(end, p.sink), tail_start);
++    return .{ .head = .{ .start = start, .count = head_end -| start }, .tail = .{ .start = tail_start, .count = end - tail_start } };
++}
++
++test "ring plan: a width takes the 64-row sink or none, 2048 excludes the sink, 0 keeps stock, anything else is refused" {
++    const t = std.testing;
++    try t.expectEqual(null, try plan(0, 0));
++    for (layout.widths) |w| {
++        try t.expectEqual(@as(?Plan, .{ .w = w, .sink = 0 }), try plan(@intCast(w), 0));
++        try t.expectEqual(@as(?Plan, .{ .w = w, .sink = 64 }), try plan(@intCast(w), 64));
++    }
++    try t.expectEqual(@as(?Plan, .{ .w = 2048, .sink = 0 }), try plan(2048, 0));
++    try t.expectError(error.DFlash2RingFullWindowExcludesSink, plan(2048, 64));
++    try t.expectError(error.DFlash2RingFullWindowExcludesSink, plan(2048, 1));
++    for ([_]u32{ 1, 64, 127, 129, 192, 4096, 100 }) |w| try t.expectError(error.UnsupportedDFlash2Config, plan(w, 0));
++    for ([_]u32{ 1, 32, 63, 65, 128 }) |kept| try t.expectError(error.UnsupportedDFlash2Config, plan(512, kept));
++    try t.expectError(error.UnsupportedDFlash2Config, plan(0, 64));
++}
++
++test "ring bytes: a stream's slot is 6.10 MB at 512+64, 11.51 MB at 1024+64 and 21.65 MB at 2048+0 beside 41.94 MB BF16" {
++    const t = std.testing;
++    const stock: usize = 5 * 2 * 2048 * kv_width * 2;
++    try t.expectEqual(@as(usize, 41_943_040), stock);
++    try t.expectEqual(@as(usize, 5_427_200), (try plan(512, 0)).?.slotBytes(5));
++    try t.expectEqual(@as(usize, 6_103_040), (try plan(512, 64)).?.slotBytes(5));
++    try t.expectEqual(@as(usize, 11_509_760), (try plan(1024, 64)).?.slotBytes(5));
++    try t.expectEqual(@as(usize, 21_647_360), (try plan(2048, 0)).?.slotBytes(5));
++    try t.expectEqual(@as(usize, 2048), (try plan(2048, 0)).?.phaseRows());
++    try t.expectEqual(@as(usize, 3_399_680), (try plan(256, 64)).?.slotBytes(5));
++    try t.expectEqual(@as(usize, 2_048_000), (try plan(128, 64)).?.slotBytes(5));
++    try t.expectEqual(@as(usize, 4_096), anchor_bytes);
++    try t.expectEqual(@as(f64, 20.5), @round(@as(f64, @floatFromInt(stock)) / 2_048_000.0 * 10.0) / 10.0);
++    try t.expectEqual(@as(f64, 6.9), @round(@as(f64, @floatFromInt(stock)) / 6_103_040.0 * 10.0) / 10.0);
++    try t.expectEqual(@as(f64, 3.64), @round(@as(f64, @floatFromInt(stock)) / 11_509_760.0 * 100.0) / 100.0);
++    try t.expectEqual(@as(f64, 1.94), @round(@as(f64, @floatFromInt(stock)) / 21_647_360.0 * 100.0) / 100.0);
++    for (layout.widths) |w| {
++        const p = (try plan(@intCast(w), 64)).?;
++        try t.expectEqual(5 * p.layerBytes() + 5 * anchor_bytes, p.slotBytes(5));
++        try t.expectEqual(layout.ringBytes(w), (try plan(@intCast(w), 0)).?.layerBytes());
++        try t.expectEqual(layout.blockBytes(w), (try plan(@intCast(w), 64)).?.layerBytes());
++        try t.expectEqual(w + 64, p.phaseRows());
++        try t.expectEqual(w, (try plan(@intCast(w), 0)).?.phaseRows());
++    }
++}
++
++const frontiers = [_]usize{ 0, 1, 2, 63, 64, 65, 127, 128, 129, 150, 192, 255, 256, 300, 511, 512, 550, 576, 1023, 1024, 1088, 1089, 2048, 4096, 32768, 131072 };
++
++test "ring walk: stored rows and the anchor name one committed position each; the sink count is min(S, c - min(c, W))" {
++    @setEvalBranchQuota(2_000_000);
++    const t = std.testing;
++    for (layout.widths) |w| {
++        for ([_]usize{ 0, 64 }) |kept| {
++            const p = (try plan(@intCast(w), @intCast(kept))).?;
++            for (frontiers) |c| {
++                const w0 = walk(c, 0, true, p);
++                try t.expectEqual(@min(c, w), w0.lc);
++                try t.expectEqual(@min(kept, c - @min(c, w)), w0.sink);
++                try t.expectEqual(@min(c, w + kept), w0.stored() + @intFromBool(w0.hasAnchor()));
++                var seen = std.StaticBitSet(1 << 17).empty;
++                var count: usize = 0;
++                while (w0.position(count)) |pos| : (count += 1) {
++                    try t.expect(pos < c);
++                    try t.expect(!seen.isSet(pos));
++                    seen.set(pos);
++                }
++                try t.expectEqual(w0.stored(), count);
++                try t.expectEqual(@as(?usize, null), w0.position(count));
++                try t.expectEqual(w0.lc > 0, w0.hasAnchor());
++                if (w0.hasAnchor()) try t.expect(!seen.isSet(c - 1));
++                // Every position of a sequence that fits inside the ring and the sink is on the walk, once.
++                if (c <= w + kept) {
++                    for (0..c) |pos| try t.expect(seen.isSet(pos) or (w0.hasAnchor() and pos == c - 1));
++                }
++                // A sequence that did not begin at position 0 keeps no sink row.
++                const borrowed = walk(c, 0, false, p);
++                try t.expectEqual(@as(usize, 0), borrowed.sink);
++                try t.expectEqual(w0.ringRows(), borrowed.stored());
++                try t.expectEqual(w0.hasAnchor(), borrowed.hasAnchor());
++            }
++        }
++    }
++}
++
++test "ring walk at a resumed sequence: no sink row, nothing before its first position, nothing at an empty frontier" {
++    const t = std.testing;
++    for (layout.widths) |w| {
++        const p = (try plan(@intCast(w), 64)).?;
++        for ([_]usize{ 0, 1, 5, 64, 100, 600, w, 1088, 4096, 32768, 131072 }) |c| {
++            for ([_]usize{ 0, 1, 7, c / 2, c / 3, c -| 1, c, c +| 3 }) |from| {
++                const w0 = walk(c, from, false, p);
++                try t.expectEqual(@as(usize, 0), w0.sink);
++                try t.expectEqual(@min(c, w, c -| from), w0.lc);
++                var i: usize = 0;
++                while (w0.position(i)) |pos| : (i += 1) try t.expect(from <= pos and pos < c - 1);
++                try t.expectEqual(w0.stored(), i);
++                if (from >= c) try t.expectEqual(@as(usize, 0), w0.stored() + @intFromBool(w0.hasAnchor()));
++                if (from + 1 == c) try t.expectEqual(@as(usize, 0), w0.stored());
++                // The same frontier of a sequence that began at 0: the sink is live, the ring rows the same.
++                try t.expectEqual(@min(@as(usize, 64), c - w0.lc), walk(c, from, true, p).sink);
++                try t.expectEqual(w0.ringRows(), walk(c, from, true, p).ringRows());
++            }
++        }
++        // With the first position at 0 the sink fills once the positions pass the ring's width.
++        try t.expectEqual(@as(usize, 0), walk(w, 0, true, p).sink);
++        try t.expectEqual(@as(usize, 1), walk(w + 1, 0, true, p).sink);
++        try t.expectEqual(@as(usize, 64), walk(w + 64, 0, true, p).sink);
++        try t.expectEqual(@as(usize, 64), walk(131072, 0, true, p).sink);
++        // A trim that begins the sequence at the finished prompt's first row keeps the sink live through its root flag.
++        const trimmed = walk(4096, 4096 - w, true, p);
++        try t.expectEqual(@as(usize, 64), trimmed.sink);
++        try t.expectEqual(@as(usize, w - 1), trimmed.ringRows());
++    }
++}
++
++test "ring walk distances: a ring row by its exact distance, a sink row one block below the ring, each in the table" {
++    const t = std.testing;
++    for (layout.widths) |w| {
++        for ([_]usize{ 0, 64 }) |kept| {
++            const p = (try plan(@intCast(w), @intCast(kept))).?;
++            for ([_]usize{ 1, 64, 65, 150, w, w + 1, w + 64, w + 65, 4096, 131072 }) |c| {
++                const w0 = walk(c, 0, true, p);
++                var i: usize = 0;
++                while (w0.position(i)) |pos| : (i += 1) {
++                    const far = w0.distance(i).?;
++                    try t.expect(far < 0);
++                    if (i < w0.sink) {
++                        try t.expectEqual(@as(i64, @intCast(i)) - @as(i64, @intCast(w0.lc + w0.sink)), far);
++                    } else {
++                        try t.expectEqual(@as(i64, @intCast(pos)) - @as(i64, @intCast(c)), far);
++                    }
++                    try t.expectEqual(@as(usize, @intCast(-far - 1)), w0.phaseRow(i).?);
++                    try t.expect(w0.phaseRow(i).? < p.phaseRows());
++                }
++                try t.expectEqual(@as(?i64, null), w0.distance(w0.stored()));
++                try t.expectEqual(@as(?usize, null), w0.phaseRow(w0.stored()));
++                if (w0.sink > 0) {
++                    try t.expectEqual(-@as(i64, @intCast(w0.lc + w0.sink)), w0.distance(0).?);
++                    try t.expectEqual(-@as(i64, @intCast(w0.lc + 1)), w0.distance(w0.sink - 1).?);
++                }
++                if (w0.ringRows() > 0) {
++                    try t.expectEqual(-@as(i64, @intCast(w0.lc)), w0.distance(w0.sink).?);
++                    try t.expectEqual(@as(i64, -2), w0.distance(w0.stored() - 1).?);
++                }
++                const anchor_flag: usize = @intFromBool(w0.hasAnchor());
++                try t.expectEqual(w0.stored(), w0.total(0, 8) - 8 - anchor_flag);
++                try t.expectEqual(w0.stored() + 2, w0.total(2, 1) - 1 - anchor_flag);
++            }
++        }
++    }
++}
++
++test "ring prefill: a short prompt is one pass, a long one a sink head and the newest rows ending at the anchor" {
++    const t = std.testing;
++    const p = (try plan(512, 64)).?;
++    const whole = prompt(0, 10, p, null);
++    try t.expectEqual(Ingest{ .head = .{ .start = 0, .count = 0 }, .tail = .{ .start = 0, .count = 10 } }, whole);
++    // A prompt a little longer than the ring: its sink's head, then exactly one ring's width, in two absorbs.
++    const long = prompt(0, 550, p, null);
++    try t.expectEqual(Ingest{ .head = .{ .start = 0, .count = 38 }, .tail = .{ .start = 38, .count = 512 } }, long);
++    try t.expect(whole.anchor());
++    const split = prompt(0, 3000, p, null);
++    try t.expectEqual(Ingest{ .head = .{ .start = 0, .count = 64 }, .tail = .{ .start = 2488, .count = 512 } }, split);
++    try t.expect(split.anchor());
++    const later = prompt(2488, 3000, p, null);
++    try t.expectEqual(@as(usize, 0), later.head.count);
++    try t.expectEqual(@as(usize, 512), later.tail.count);
++    try t.expect(later.anchor());
++    const early = prompt(0, 100, p, 3000 - 512);
++    try t.expectEqual(Ingest{ .head = .{ .start = 0, .count = 64 }, .tail = .{ .start = 100, .count = 0 } }, early);
++    try t.expect(!early.anchor());
++    const trimmed = prompt(2000, 3000, p, 3000 - 512);
++    try t.expectEqual(Ingest{ .head = .{ .start = 2000, .count = 0 }, .tail = .{ .start = 2488, .count = 512 } }, trimmed);
++    try t.expectEqual(@as(usize, 0), prompt(3000, 3000, p, null).rows());
++    try t.expectEqual(@as(usize, 6), prompt(2, 8, (try plan(128, 0)).?, null).rows());
++    try t.expectEqual(Ingest{ .head = .{ .start = 0, .count = 0 }, .tail = .{ .start = 0, .count = 65 } }, prompt(0, 65, (try plan(128, 64)).?, null));
++}
++
++test "ring prefill: under every chunking the first hold's rows are projected; trimmed, a hold after any chunk finds its rows" {
++    @setEvalBranchQuota(6_000_000);
++    const t = std.testing;
++    for ([_]usize{ 128, 512, 1024 }) |w| {
++        for ([_]usize{ 0, 64 }) |kept| {
++            const p = (try plan(@intCast(w), @intCast(kept))).?;
++            for ([_]usize{ 1, 2, 63, 64, 65, 200, w, 1088, 1089, 4096, 5000 }) |plen| {
++                const total = plen - 1;
++                const live = total -| p.w;
++                for ([_]usize{ 1, 7, 64, 100, 511, 512, 2048, 4096 }) |chunk| {
++                    for ([_]bool{ false, true }) |trim| {
++                        var written = std.StaticBitSet(1 << 13).empty;
++                        var projected: usize = 0;
++                        var at: usize = 0;
++                        while (at < total) {
++                            const end = @min(total, at + chunk);
++                            const take = prompt(at, end, p, if (trim) live else null);
++                            try t.expectEqual(end, take.tail.start + take.tail.count);
++                            try t.expect(at <= take.tail.start);
++                            try t.expect(take.tail.count <= p.w and take.head.count <= kept);
++                            try t.expect(take.head.start + take.head.count <= take.tail.start);
++                            for (take.head.start..take.head.start + take.head.count) |pos| {
++                                try t.expect(pos < kept);
++                                written.set(pos);
++                            }
++                            for (take.tail.start..end) |pos| written.set(pos);
++                            projected += take.rows();
++                            at = end;
++                            // A hold right after this absorb: with the trim only once the prompt is finished.
++                            if (!trim or at == total) {
++                                const w0 = walk(at, if (trim) live else 0, true, p);
++                                var i: usize = 0;
++                                while (w0.position(i)) |pos| : (i += 1) try t.expect(written.isSet(pos));
++                            }
++                        }
++                        // Trimmed, the finished prompt's rows are projected once; untrimmed, each absorb its own tail.
++                        if (trim) try t.expect(projected <= p.w + kept) else try t.expect(projected <= kept + (total / chunk + 1) * @min(chunk, p.w));
++                    }
++                }
++            }
++        }
++    }
++}
++
++test "ring decode: rewinding never reads an evicted physical slot across widths and W=512 frontier 568->567" {
++    const t = std.testing;
++    // Regression: W=512 frontier 568->567 leaves slot 55 holding discarded 567; walk must not read it as 55.
++    {
++        const p = (try plan(512, 64)).?;
++        var ring_slot: [512]?usize = @splat(null);
++        var sink_slot: [64]?usize = @splat(null);
++        var anchor: ?usize = null;
++        var from: u64 = 0;
++        var c: u64 = 0;
++        for (0..568) |pos| {
++            ring_slot[pos & 511] = pos;
++            if (pos < 64) sink_slot[pos] = pos;
++        }
++        anchor = 567;
++        from = retainedFrom(from, c, 0, 568, p.w);
++        c = 568;
++        try t.expectEqual(@as(u64, 56), from);
++        try t.expectEqual(@as(?usize, 567), ring_slot[55]);
++        // Rewind 568 -> 567 by rewriting [565, 567): slot 55 still holds discarded 567.
++        for (565..567) |pos| ring_slot[pos & 511] = pos;
++        anchor = 566;
++        from = retainedFrom(from, c, 565, 567, p.w);
++        c = 567;
++        try t.expectEqual(@as(u64, 56), from);
++        try t.expectEqual(@as(?usize, 567), ring_slot[55]);
++        const w0 = walk(@intCast(c), @intCast(from), true, p);
++        try t.expectEqual(@as(usize, 511), w0.lc);
++        try t.expectEqual(@as(usize, 56), w0.sink);
++        var i: usize = 0;
++        while (w0.position(i)) |pos| : (i += 1) {
++            if (i < w0.sink) {
++                try t.expectEqual(@as(?usize, pos), sink_slot[pos]);
++            } else {
++                try t.expectEqual(@as(?usize, pos), ring_slot[pos & 511]);
++            }
++        }
++        try t.expectEqual(@as(?usize, 566), anchor);
++    }
++    for (layout.widths) |w| {
++        for ([_]usize{ 0, 64 }) |kept| {
++            const p = (try plan(@intCast(w), @intCast(kept))).?;
++            for ([_]usize{ 0, 1, 64, w - 1, w, w + 1, w + 56, 2048 }) |prompt_len| {
++                var ring_slot: [1024]?usize = @splat(null);
++                var sink_slot: [64]?usize = @splat(null);
++                var anchor: ?usize = null;
++                var from: u64 = 0;
++                var c: u64 = 0;
++                if (prompt_len > 0) {
++                    const take = prompt(0, prompt_len, p, null);
++                    for (take.head.start..take.head.start + take.head.count) |pos| {
++                        ring_slot[pos & (w - 1)] = pos;
++                        if (pos < kept) sink_slot[pos] = pos;
++                    }
++                    for (take.tail.start..take.tail.start + take.tail.count) |pos| {
++                        ring_slot[pos & (w - 1)] = pos;
++                        if (pos < kept) sink_slot[pos] = pos;
++                    }
++                    if (take.anchor()) anchor = prompt_len - 1;
++                    from = retainedFrom(from, c, 0, prompt_len, w);
++                    c = prompt_len;
++                }
++                for (0..40) |round| {
++                    const k: u64 = 1 + (round * 5) % 8;
++                    const at: u64 = if (round % 7 == 6) c -| 3 else if (round % 11 == 10) c -| 1 else c;
++                    for (@as(usize, @intCast(at))..@as(usize, @intCast(at + k))) |pos| {
++                        ring_slot[pos & (w - 1)] = pos;
++                        if (pos < kept) sink_slot[pos] = pos;
++                    }
++                    anchor = @intCast(at + k - 1);
++                    from = retainedFrom(from, c, at, at + k, w);
++                    c = at + k;
++                    const w0 = walk(@intCast(c), @intCast(from), true, p);
++                    var i: usize = 0;
++                    while (w0.position(i)) |pos| : (i += 1) {
++                        if (i < w0.sink) {
++                            try t.expectEqual(@as(?usize, pos), sink_slot[pos]);
++                        } else {
++                            try t.expectEqual(@as(?usize, pos), ring_slot[pos & (w - 1)]);
++                        }
++                    }
++                    if (w0.hasAnchor()) try t.expectEqual(@as(?usize, @intCast(c - 1)), anchor);
++                }
++            }
++        }
++    }
++}
++
+ test "stock ring: after a rewind of three or more rows a hold reads no row the discarded tail left in a slot" {
+     const t = std.testing;
+     const w: u64 = 2048;
+@@ -71,3 +557,68 @@ test "stock ring: after a rewind of three or more rows a hold reads no row the d
+         }
+     }
+ }
++
++test "ring sink RoPE bounds and parity: dflash_ring.cu behind index stays in [0, w+sink) and matches exact angle" {
++    const t = std.testing;
++    var table: [1088 * layout.dim]f32 = undefined;
++    for (layout.widths) |w| {
++        const p = (try plan(@intCast(w), 64)).?;
++        const slice = table[0 .. p.phaseRows() * layout.dim];
++        phases(p, slice);
++        for ([_]usize{ w + 1, w + 63, w + 64, 4096, 131072 }) |c| {
++            const w0 = walk(c, 0, true, p);
++            try t.expect(w0.sink > 0);
++            for (0..w0.sink) |n| {
++                const behind = w0.lc + w0.sink - n - 1;
++                try t.expectEqual(w0.phaseRow(n).?, behind);
++                try t.expect(behind < p.phaseRows());
++                for ([_]usize{ 0, 1, 31, 63 }) |d| {
++                    const front = @as(f64, @as(f32, @floatFromInt(c)) * frequency(d));
++                    const fc = @cos(front);
++                    const fs = @sin(front);
++                    const pc = @as(f64, slice[behind * layout.dim + 2 * d]);
++                    const ps = @as(f64, slice[behind * layout.dim + 2 * d + 1]);
++                    const angle = front - @as(f64, @floatFromInt(w0.lc + w0.sink - n)) * frequency(d);
++                    try t.expectApproxEqAbs(@cos(angle), pc * fc - ps * fs, 1e-5);
++                    try t.expectApproxEqAbs(@sin(angle), ps * fc + pc * fs, 1e-5);
++                }
++            }
++            if (c >= w + 64) try t.expectEqual(w + 63, w0.phaseRow(0).?);
++        }
++    }
++    // Full-width 2048+0 walk, distances and phase bounds across frontiers up to 131072.
++    {
++        const p2048 = (try plan(2048, 0)).?;
++        for ([_]usize{ 0, 1, 64, 1024, 2047, 2048, 2049, 4096, 32768, 131072 }) |c| {
++            const w0 = walk(c, 0, true, p2048);
++            try t.expectEqual(@min(c, 2048), w0.lc);
++            try t.expectEqual(@as(usize, 0), w0.sink);
++            if (w0.ringRows() > 0) {
++                try t.expectEqual(@as(usize, w0.lc - 1), w0.phaseRow(0).?);
++                try t.expect(w0.phaseRow(0).? < p2048.phaseRows());
++                try t.expectEqual(@as(usize, 1), w0.phaseRow(w0.ringRows() - 1).?);
++            }
++        }
++    }
++}
++
++test "ring phases: row i is the angle of distance i + 1 on every frequency; frequencies run 1 down to 10000^(-63/64)" {
++    const t = std.testing;
++    try t.expectEqual(@as(f32, 1), frequency(0));
++    try t.expectApproxEqRel(@as(f32, 0.01), frequency(32), 1e-6);
++    try t.expectApproxEqRel(@as(f32, 0.1), frequency(16), 1e-6);
++    try t.expectApproxEqRel(@as(f32, @floatCast(std.math.pow(f64, 10.0, -3.9375))), frequency(63), 1e-6);
++    const p = (try plan(128, 64)).?;
++    var table: [192 * layout.dim]f32 = undefined;
++    phases(p, &table);
++    try t.expectApproxEqRel(@as(f32, @floatCast(@cos(@as(f64, -1)))), table[0], 1e-6);
++    try t.expectApproxEqRel(@as(f32, @floatCast(@sin(@as(f64, -1)))), table[1], 1e-6);
++    try t.expectApproxEqRel(@as(f32, @floatCast(@cos(-192 * @as(f64, frequency(63))))), table[191 * layout.dim + 126], 1e-6);
++    try t.expectApproxEqRel(@as(f32, @floatCast(@sin(-192 * @as(f64, frequency(63))))), table[191 * layout.dim + 127], 1e-6);
++    try t.expectApproxEqRel(@as(f32, @floatCast(@cos(-65 * @as(f64, frequency(1))))), table[64 * layout.dim + 2], 1e-6);
++    try t.expectApproxEqRel(@as(f32, @floatCast(@cos(@as(f64, -2)))), table[layout.dim], 1e-6);
++    try t.expectApproxEqRel(@as(f32, @floatCast(@sin(@as(f64, -2)))), table[layout.dim + 1], 1e-6);
++    var every = true;
++    for (table) |v| every = every and v >= -1 and v <= 1;
++    try t.expect(every);
++}
+diff --git a/zig/src/families/inkling2/mini_native.zig b/zig/src/families/inkling2/mini_native.zig
+index ca4c95efc..7ea335788 100644
+--- a/zig/src/families/inkling2/mini_native.zig
++++ b/zig/src/families/inkling2/mini_native.zig
+@@ -232,6 +232,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+         error.DFlash2MissingFile => "--drafter: that folder has no model.safetensors or config.json of a DFlash2 draft model",
+         error.DFlash2MissingTensor, error.DFlash2TensorShape => "--drafter: that model.safetensors is not Inkling 2 Mini's DFlash2 draft (the log names the tensor)",
+         error.UnsupportedDFlash2Config => "--drafter: unsupported Inkling 2 Mini DFlash2 config (tap sets: 5/23/41/48 or 42/44/46/48)",
++        error.DFlash2RingFullWindowExcludesSink => "TF_INKLING2_TEMET_RING_W=2048 excludes TF_INKLING2_TEMET_RING_SINK (leave TF_INKLING2_TEMET_RING_SINK=0)",
+         error.DFlash2WeightRange => "--drafter: a DFlash2 weight has no finite nonzero range for its FP8 copy (TF_INKLING2_DRAFT_LAYERS8=0 serves it in BF16)",
+         error.StructuresUnsupported => "structured output is not built for Inkling 2 Mini on CUDA yet",
+         error.NoAllowedToken => "structured output: the grammar allowed no token with a usable score at this step",
+@@ -277,7 +278,7 @@ test "Inkling 2 Mini open: --loops and captured kernels are refused by name befo
+ }
+ 
+ test "every refusal of its own is worded, the rest left to the server" {
+-    for ([_]anyerror{ error.Inkling2MiniLoopsFixed, error.Inkling2MiniImages, error.Inkling2MiniNoRollback, error.Inkling2NotLooped, error.Inkling2WeightMap, error.Inkling2Nvfp4Denominator, error.PastContext, error.NoFreeSlot, error.NoDraftHead, error.Inkling2KeepPath, error.Inkling2TapsNotHeld, error.UnsupportedInkling2Taps, error.UnpreparedInkling2Taps, error.TapsAfterStreams, error.DFlash2MissingFile, error.UnsupportedDFlash2Config, error.DFlash2TensorShape, error.DSparkBits, error.DSparkMissingFile, error.DSparkTensorShape, error.UnsupportedDSparkConfig, error.StructuresUnsupported, error.NoAllowedToken, error.CapturedKernels, error.ParallelPastRound, error.ParallelPastMemory, error.NoStreamFits }) |e| {
++    for ([_]anyerror{ error.Inkling2MiniLoopsFixed, error.Inkling2MiniImages, error.Inkling2MiniNoRollback, error.Inkling2NotLooped, error.Inkling2WeightMap, error.Inkling2Nvfp4Denominator, error.PastContext, error.NoFreeSlot, error.NoDraftHead, error.Inkling2KeepPath, error.Inkling2TapsNotHeld, error.UnsupportedInkling2Taps, error.UnpreparedInkling2Taps, error.TapsAfterStreams, error.DFlash2MissingFile, error.UnsupportedDFlash2Config, error.DFlash2RingFullWindowExcludesSink, error.DFlash2TensorShape, error.DSparkBits, error.DSparkMissingFile, error.DSparkTensorShape, error.UnsupportedDSparkConfig, error.StructuresUnsupported, error.NoAllowedToken, error.CapturedKernels, error.ParallelPastRound, error.ParallelPastMemory, error.NoStreamFits }) |e| {
+         try std.testing.expect(explain(null, e) != null);
+     }
+     try std.testing.expect(explain(null, error.OutOfMemory) == null);
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 33df3ad2c..80952a324 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -83,6 +83,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TENSORFOLD_UNIFIED_HOST_COUNTS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (an integrated GPU on Linux: 1 counts /proc/meminfo, 0 the CUDA pool)" },
+     .{ .name = "TF_ROCE_GID_INDEX", .scope = .cuda, .kind = .u32, .forms = "a whole GID index from 0 to 2147483647" },
+     .{ .name = "TF_QWEN35_CHUNK_SOLO", .scope = .cuda, .kind = .size, .forms = "a solo prompt pass's rows, 4096 (off) or 8192" },
++    .{ .name = "TF_INKLING2_TEMET_RING_W", .scope = .cuda, .kind = .u32, .only = &.{ 0, 128, 256, 512, 1024, 2048 }, .forms = "0 (the stock BF16 window), 128, 256, 512, 1024 or 2048 (the Inkling 2 Mini DFlash2 drafter's FP8 context ring rows a layer)" },
++    .{ .name = "TF_INKLING2_TEMET_RING_SINK", .scope = .cuda, .kind = .u32, .only = &.{ 0, 64 }, .forms = "0 or 64 (the ring's write-once sink rows for widths 128..1024; 2048 requires 0)" },
+     .{ .name = "TF_GEMMA4_CHUNK_SOLO", .scope = .gemma4, .kind = .size, .forms = "a solo prompt pass's rows, a multiple of 512 up to 4096" },
+     .{ .name = "TF_DRAMA_PREFILL_ROWS", .scope = .drama3, .kind = .u32, .trim = " ", .forms = "whole prompt rows a chunk, 1 through 1024 (checked when a Drama 3 checkpoint opens)" },
+     .{ .name = "TF_DRAMA_REFERENCE_CACHE", .scope = .drama3, .kind = .u32, .trim = " ", .forms = "kept reference states, 0 (off) through 16 (checked when a Drama 3 checkpoint opens)" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index e4aabc23f..f5c2876c1 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -75,6 +75,9 @@ const valid = [_]Case{
+     .{ .name = "TF_QWEN_KV_PAGE_TEST", .raw = "2147483647", .n = 2147483647 },
+     .{ .name = "TF_COST_KEY_TRACE", .raw = "0", .n = 0 },
+     .{ .name = "TF_COST_KEY_TRACE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_TEMET_RING_W", .raw = "512", .n = 512 },
++    .{ .name = "TF_INKLING2_TEMET_RING_W", .raw = "2048", .n = 2048 },
++    .{ .name = "TF_INKLING2_TEMET_RING_SINK", .raw = "64", .n = 64 },
+     .{ .name = "TF_TIMING", .raw = "0", .n = 0 },
+     .{ .name = "TF_TIMING", .raw = "1", .n = 1 },
+     .{ .name = "TF_NO_TREES", .raw = "0", .n = 0 },
+@@ -252,6 +255,8 @@ test "environment: range, enum, whitespace and native prompt geometry refusals a
+         .{ "TF_TIMING", "2" },                         .{ "TF_NO_TREES", "true" },
+         .{ "TF_MTP_TREES", "yes" },                    .{ "TF_MTP_BATCH", "off" },
+         .{ "TF_QWEN_POOL_LOG", "true" },               .{ "TF_COST_KEY_TRACE", "on" },
++        .{ "TF_INKLING2_TEMET_RING_W", "4096" },       .{ "TF_INKLING2_TEMET_RING_W", "100" },
++        .{ "TF_INKLING2_TEMET_RING_SINK", "32" },      .{ "TF_INKLING2_TEMET_RING_SINK", "true" },
+     }) |c| try t.expectError(error.InvalidEnvironment, e.parse(c[0], c[1]));
+     try t.expectEqual(@as(?u64, null), try e.parse("TF_CUDA_DEVICE", "   "));
+     try t.expectEqual(@as(?u64, 0), try e.parse("TF_Q27_COPY_ROWS", "+0"));
+diff --git a/zig/tests/inkling2_ring_live.cu b/zig/tests/inkling2_ring_live.cu
+new file mode 100644
+index 000000000..4bb997f30
+--- /dev/null
++++ b/zig/tests/inkling2_ring_live.cu
+@@ -0,0 +1,294 @@
++// The serving ring's kernels against inkling2_ring_ref.cpp on a CUDA device: commit, walk and the Semi-AR passes.
++#include <cuda_bf16.h>
++// Link the ring's image and the stock DFlash2 image compiled as the build compiles them, for sm_121a.
++#include <cuda_runtime.h>
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <vector>
++#include "inkling2_ring_ref.h"
++
++// The ring's kernels, as dflash_ring.cu defines them, and the stock merge kernel every pass ends with.
++extern "C" __global__ void tf_ink2d_ring_ctx_kv(const __nv_bfloat16*, const __nv_bfloat16*, const long long*, const unsigned long long*,
++                                                const unsigned char*, long long, unsigned long long, int, int, int, int, int, int, float,
++                                                const float*);
++extern "C" __global__ void tf_ink2d_ring_attn_part(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
++                                                   const unsigned long long*, const long long*, const long long*, const unsigned*, int, int,
++                                                   int, float, float*, float*, float*, int, int, int, const float2*, const float*);
++extern "C" __global__ void tf_ink2d_ring_attn_semiar(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
++                                                     const unsigned long long*, const long long*, const long long*, const unsigned*,
++                                                     const unsigned long long*, int, int, float, float*, float*, float*, int, int, int, int,
++                                                     int, const float2*, const float*);
++extern "C" __global__ void tf_ink2d_attn_merge(const float*, const float*, const float*, __nv_bfloat16*);
++
++namespace {
++using ref::Case;
++using ref::Counts;
++using ref::Walk;
++#define CK(x) do { if (cudaError_t e = (x); e != cudaSuccess) { fprintf(stderr, "line %d: %s\n", __LINE__, cudaGetErrorString(e)); exit(1); } } while (0)
++
++template <typename T>
++struct Dev {
++    T* p = nullptr;
++    size_t n;
++    // An empty range keeps a device address and copies nothing.
++    explicit Dev(size_t count) : n(count) { CK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T))); }
++    ~Dev() { cudaFree(p); }
++    void put(const void* host) const { if (n) CK(cudaMemcpy(p, host, n * sizeof(T), cudaMemcpyHostToDevice)); }
++    void get(void* host) const { if (n) CK(cudaMemcpy(host, p, n * sizeof(T), cudaMemcpyDeviceToHost)); }
++    void zero() const { CK(cudaMemset(p, 0, std::max<size_t>(n, 1) * sizeof(T))); }
++};
++
++template <typename... A>
++void launch(const void* kernel, dim3 grid, dim3 block, A... args) {
++    void* pointers[] = {static_cast<void*>(&args)...};
++    CK(cudaLaunchKernel(kernel, grid, block, pointers, 0, nullptr));
++    CK(cudaGetLastError());
++}
++
++// The nearest BF16 to a float, as its bits.
++unsigned short to_bits(float x) {
++    unsigned u = 0;
++    std::memcpy(&u, &x, 4);
++    if ((u & 0x7fffffffu) > 0x7f800000u) return (unsigned short)((u >> 16) | 0x40u);
++    u += 0x7fffu + ((u >> 16) & 1u);
++    return (unsigned short)(u >> 16);
++}
++
++// The cosine and sine of every distance a stored row sits at, as the serving host builds them.
++std::vector<float> phases(const Case& c) {
++    std::vector<float> table((size_t)(c.width + c.sink) * 128);
++    for (int i = 0; i < c.width + c.sink; ++i)
++        for (int d = 0; d < 64; ++d) {
++            const double angle = -(double)(i + 1) * std::pow(10000.0, -d / 64.0);
++            table[(size_t)i * 128 + 2 * d] = (float)std::cos(angle);
++            table[(size_t)i * 128 + 2 * d + 1] = (float)std::sin(angle);
++        }
++    return table;
++}
++}  // namespace
++
++int main(int argc, char** argv) {
++    const bool quick = argc > 1 && std::strcmp(argv[1], "quick") == 0;
++    std::mt19937 rng(20261220);
++    std::uniform_real_distribution<float> uniform(-2.f, 2.f);
++    const auto draw = [&](std::vector<unsigned short>& v) { for (unsigned short& h : v) h = to_bits(uniform(rng)); };
++    std::vector<float> freq(64);
++    for (int d = 0; d < 64; ++d) freq[d] = (float)std::pow(10000.0, -d / 64.0);
++    Dev<float> d_freq(64);
++    d_freq.put(freq.data());
++    const long long seams[] = {0, 1, 2, 63, 64, 65, 127, 128, 129, 150, 192, 255, 256, 300, 511, 512, 550, 576, 1023, 1024, 1088, 1089, 2048, 4096, 32768, 131072};
++    std::vector<Case> cases;
++    // Every width with/without sink at seam lengths; resumed, trimmed, 16-row, batched (CH=4) and Semi-AR passes.
++    for (int width : {128, 256, 512, 1024}) {
++        for (int k = 0; k < 26; k += quick ? 4 : 1) {
++            cases.push_back({width, 64, 8, 0, 0, 1, k % ref::LAYERS, seams[k], 0, true, false});
++            if (k % 2 == 0) cases.push_back({width, 0, 8, 0, 0, 1, k % ref::LAYERS, seams[k], 0, true, false});
++        }
++        for (long long c0 : {600, 4096, 32768}) {
++            cases.push_back({width, 64, 8, 0, 0, 1, 4, c0, c0 / 3, false, false});
++            cases.push_back({width, 64, 8, 0, 0, 1, 4, c0, std::max<long long>(c0 - width, 0), true, false});
++            cases.push_back({width, 64, 16, 0, 0, 3, 3, c0, 0, true, false});
++            cases.push_back({width, 64, 8, 0, 0, 4, 2, c0, 0, true, false});
++            cases.push_back({width, 64, 16, 0, 1, 2, 1, c0, 0, true, true});
++            cases.push_back({width, 64, 16, 8, 0, 1, 0, c0, 0, true, true});
++        }
++    }
++    // Full-width W=2048+0 (sink=0 only): seams through 131072, batched S=4 (CH=4), 16-row and Semi-AR passes.
++    for (int k = 0; k < 26; k += quick ? 4 : 2)
++        cases.push_back({2048, 0, 8, 0, 0, 1, k % ref::LAYERS, seams[k], 0, true, false});
++    cases.push_back({2048, 0, 8, 0, 0, 1, 4, 131072, 0, true, false});
++    for (long long c0 : {2048LL, 4096LL, 32768LL}) {
++        cases.push_back({2048, 0, 8, 0, 0, 1, 4, c0, c0 / 3, false, false});
++        cases.push_back({2048, 0, 8, 0, 0, 4, 2, c0, 0, true, false});
++        cases.push_back({2048, 0, 16, 0, 0, 4, 3, c0, 0, true, false});
++        cases.push_back({2048, 0, 16, 0, 1, 2, 1, c0, 0, true, true});
++        cases.push_back({2048, 0, 16, 8, 0, 4, 0, c0, 0, true, true});
++    }
++    Counts total;
++    size_t runs = 0, max_rows = 0, singles = 0, single_miss = 0, saved = 0, save_miss = 0;
++    for (const Case& c : cases) {
++        Counts r;
++        std::vector<long long> starts, froms, pos;
++        std::vector<int> roots, owner;
++        std::vector<unsigned char> last;
++        std::vector<Walk> walks;
++        for (int s = 0; s < c.streams; ++s) {
++            starts.push_back(c.start + 7 * s);
++            froms.push_back(c.from);
++            roots.push_back(c.root ? 1 : 0);
++            const Walk w = ref::walk_of(c, starts[s], froms[s], roots[s] != 0);
++            walks.push_back(w);
++            max_rows = std::max(max_rows, (size_t)w.T);
++        }
++        // A prompt goes in as its head and then its tail: a long prompt's two share ring slots, so never in one launch.
++        bool split = false;
++        for (const Walk& w : walks) split = split || w.n_store + w.n_anchor > c.width;
++        size_t head = 0;
++        for (int pass = 0; pass < 2; ++pass)
++            for (int s = 0; s < c.streams; ++s) {
++                const Walk& w = walks[s];
++                const long long first = pass == 0 ? 0 : w.n_sink, stop = pass == 0 ? w.n_sink : w.n_store + w.n_anchor;
++                for (long long n = first; n < stop; ++n) {
++                    pos.push_back(n < w.n_sink ? n : starts[s] - w.lc + (n - w.n_sink));
++                    owner.push_back(s);
++                    last.push_back(n + 1 == w.n_store + w.n_anchor);
++                    head += pass == 0;
++                }
++            }
++        const size_t committed = pos.size();
++        std::vector<unsigned short> raw(std::max<size_t>(committed, 1) * 2 * ref::KVW), kn(ref::LAYERS * ref::HD);
++        draw(raw);
++        for (unsigned short& h : kn) h = to_bits(1.f + 0.1f * uniform(rng));
++        Dev<unsigned short> d_raw(raw.size()), d_kn(kn.size());
++        Dev<unsigned char> d_slots(c.streams * ref::slot_bytes(c)), d_last(committed);
++        Dev<long long> d_pos(committed);
++        Dev<unsigned long long> d_ring_of(committed);
++        d_raw.put(raw.data());
++        d_kn.put(kn.data());
++        d_slots.zero();
++        d_pos.put(pos.data());
++        d_last.put(last.data());
++        std::vector<unsigned long long> ring_of;
++        for (int o : owner) ring_of.push_back((unsigned long long)d_slots.p + o * ref::slot_bytes(c));
++        d_ring_of.put(ring_of.data());
++        const auto batch = [&](size_t at, size_t count) {
++            if (count == 0) return;
++            for (int layer = 0; layer < ref::LAYERS; ++layer)
++                launch((const void*)tf_ink2d_ring_ctx_kv, dim3((unsigned)count, ref::KVH), dim3(64),
++                       (const __nv_bfloat16*)(d_raw.p + at * 2 * ref::KVW), (const __nv_bfloat16*)(d_kn.p + layer * ref::HD), (const long long*)(d_pos.p + at),
++                       (const unsigned long long*)(d_ring_of.p + at), (const unsigned char*)(d_last.p + at), (long long)0, (unsigned long long)0, 0,
++                       layer, ref::LAYERS, c.width, (int)ref::block_bytes(c), c.sink, ref::EPS, (const float*)d_freq.p);
++        };
++        if (split) {
++            batch(0, head);
++            batch(head, committed - head);
++        } else {
++            batch(0, committed);
++        }
++        CK(cudaDeviceSynchronize());
++        std::vector<unsigned char> slots(c.streams * ref::slot_bytes(c));
++        d_slots.get(slots.data());
++        const Walk& w = walks[0];
++        if (w.n_store + w.n_anchor > 0) {
++            // Stream 0's rows once more through the single path, the sink's rows then the ring's, one absorb each.
++            Dev<unsigned char> d_one(ref::slot_bytes(c));
++            d_one.zero();
++            for (int layer = 0; layer < ref::LAYERS; ++layer) {
++                const auto single = [&](long long pos0, long long count, int anchor) {
++                    if (count == 0) return;
++                    launch((const void*)tf_ink2d_ring_ctx_kv, dim3((unsigned)count, ref::KVH), dim3(64),
++                           (const __nv_bfloat16*)(d_raw.p + (pos0 == 0 ? 0 : head) * 2 * ref::KVW), (const __nv_bfloat16*)(d_kn.p + layer * ref::HD),
++                           (const long long*)nullptr, (const unsigned long long*)nullptr, (const unsigned char*)nullptr, pos0,
++                           (unsigned long long)d_one.p, anchor, layer, ref::LAYERS, c.width, (int)ref::block_bytes(c), c.sink, ref::EPS,
++                           (const float*)d_freq.p);
++                };
++                single(0, w.n_sink, 0);
++                single(starts[0] - w.lc, w.n_ring + w.n_anchor, 1);
++            }
++            std::vector<unsigned char> one(ref::slot_bytes(c));
++            CK(cudaDeviceSynchronize());
++            d_one.get(one.data());
++            for (int layer = 0; layer < ref::LAYERS; ++layer) {
++                singles += ref::block_bytes(c) + 4 * ref::KVW;
++                single_miss += std::memcmp(one.data() + layer * ref::block_bytes(c), slots.data() + layer * ref::block_bytes(c), ref::block_bytes(c)) != 0;
++                single_miss += std::memcmp(one.data() + ref::LAYERS * ref::block_bytes(c) + layer * 4 * ref::KVW,
++                                           slots.data() + ref::LAYERS * ref::block_bytes(c) + layer * 4 * ref::KVW, 4 * ref::KVW) != 0;
++            }
++        }
++        ref::commit(c, committed, split ? head : 0, raw.data(), kn.data(), pos.data(), owner.data(), last.data(), slots.data(), freq.data(), r);
++        // The pass: queries, the block's keys and values, and for a Semi-AR pass its committed blocks.
++        const size_t rows = (size_t)c.streams * c.rows;
++        std::vector<unsigned short> q(rows * ref::QH * ref::HD), kb(rows * ref::KVW), vb(rows * ref::KVW), state(c.semi ? (size_t)c.streams * ref::STATE_ROWS : 0);
++        draw(q);
++        draw(kb);
++        draw(vb);
++        draw(state);
++        Dev<unsigned short> d_q(q.size()), d_kb(kb.size()), d_vb(vb.size()), d_state(state.size()), d_att(rows * ref::QH * ref::HD);
++        Dev<float> d_pm(rows * ref::QH * ref::CH), d_pl(rows * ref::QH * ref::CH), d_pacc(rows * ref::QH * ref::CH * ref::HD);
++        Dev<long long> d_starts(starts.size()), d_froms(froms.size());
++        Dev<unsigned> d_roots(roots.size()), d_phase((size_t)(c.width + c.sink) * 128);
++        std::vector<unsigned long long> rings, states;
++        for (int s = 0; s < c.streams; ++s) {
++            rings.push_back((unsigned long long)d_slots.p + s * ref::slot_bytes(c));
++            states.push_back((unsigned long long)d_state.p + s * ref::STATE_ROWS * 2);
++        }
++        Dev<unsigned long long> d_rings(rings.size()), d_states(states.size());
++        d_q.put(q.data());
++        d_kb.put(kb.data());
++        d_vb.put(vb.data());
++        if (c.semi) d_state.put(state.data());
++        d_starts.put(starts.data());
++        d_froms.put(froms.data());
++        d_roots.put(roots.data());
++        d_rings.put(rings.data());
++        const std::vector<float> phase = phases(c);
++        d_phase.put(phase.data());
++        if (c.semi) d_states.put(states.data());
++        const float scale = 1.0f / std::sqrt((float)ref::HD);
++        if (c.semi) {
++            launch((const void*)tf_ink2d_ring_attn_semiar, dim3(c.streams, ref::KVH, ref::CH), dim3(16 * 32),
++                   (const __nv_bfloat16*)d_q.p, (const __nv_bfloat16*)d_kb.p, (const __nv_bfloat16*)d_vb.p,
++                   (const unsigned long long*)d_rings.p, (const long long*)d_starts.p, (const long long*)d_froms.p,
++                   (const unsigned*)d_roots.p, (const unsigned long long*)d_states.p, c.layer, ref::LAYERS, scale, d_pm.p, d_pl.p,
++                   d_pacc.p, c.past, c.save, c.width, (int)ref::block_bytes(c), c.sink, (const float2*)d_phase.p, (const float*)d_freq.p);
++        } else {
++            launch((const void*)tf_ink2d_ring_attn_part, dim3(c.streams, ref::KVH, ref::CH), dim3(c.rows * 32),
++                   (const __nv_bfloat16*)d_q.p, (const __nv_bfloat16*)d_kb.p, (const __nv_bfloat16*)d_vb.p,
++                   (const unsigned long long*)d_rings.p, (const long long*)d_starts.p, (const long long*)d_froms.p,
++                   (const unsigned*)d_roots.p, c.layer, ref::LAYERS, c.rows, scale, d_pm.p, d_pl.p, d_pacc.p, c.width,
++                   (int)ref::block_bytes(c), c.sink, (const float2*)d_phase.p, (const float*)d_freq.p);
++        }
++        launch((const void*)tf_ink2d_attn_merge, dim3((unsigned)rows, ref::QH), dim3(ref::HD), (const float*)d_pm.p, (const float*)d_pl.p,
++               (const float*)d_pacc.p, (__nv_bfloat16*)d_att.p);
++        CK(cudaDeviceSynchronize());
++        std::vector<unsigned short> att(rows * ref::QH * ref::HD);
++        d_att.get(att.data());
++        for (int s = 0; s < c.streams; ++s)
++            ref::walk(c, walks[s], starts[s], slots.data() + s * ref::slot_bytes(c),
++                      c.semi ? (const unsigned char*)(state.data() + s * ref::STATE_ROWS) : nullptr,
++                      kb.data() + s * c.rows * ref::KVW, vb.data() + s * c.rows * ref::KVW, q.data() + s * c.rows * ref::QH * ref::HD,
++                      freq.data(), att.data() + s * c.rows * ref::QH * ref::HD, r);
++        if (c.save) {
++            // The saved block: C_{m-1}'s keys and values, as the pass keeps them for the next one.
++            std::vector<unsigned short> after(state.size());
++            d_state.get(after.data());
++            for (int s = 0; s < c.streams; ++s)
++                for (int j = 0; j < 8; ++j) {
++                    const unsigned short* kept = after.data() + s * ref::STATE_ROWS + c.layer * 2 * ref::COMMIT * ref::KVW + (c.past + j) * ref::KVW;
++                    saved += 2 * ref::KVW;
++                    for (int d = 0; d < ref::KVW; ++d) {
++                        save_miss += kept[d] != kb[(s * 16 + j) * ref::KVW + d];
++                        save_miss += kept[ref::COMMIT * ref::KVW + d] != vb[(s * 16 + j) * ref::KVW + d];
++                    }
++                }
++        }
++        runs++;
++        total.outputs += r.outputs; total.off_one += r.off_one; total.off_many += r.off_many; total.codes += r.codes;
++        total.code_miss += r.code_miss; total.values += r.values; total.value_miss += r.value_miss; total.scales += r.scales;
++        total.scale_miss += r.scale_miss; total.sinks += r.sinks; total.sink_miss += r.sink_miss; total.anchors += r.anchors;
++        total.anchor_miss += r.anchor_miss; total.nonfinite += r.nonfinite;
++        total.worst = std::max(total.worst, r.worst);
++        if (r.nonfinite || r.off_many || single_miss || save_miss || r.anchor_miss || r.sink_miss || r.scale_miss || r.value_miss)
++            printf("case w%d+s%d rows%d past%d save%d streams%d layer%d start%lld from%lld: outputs %zu, %zu past one, %zu past two, %zu nonfinite, worst %.1f\n",
++                   c.width, c.sink, c.rows, c.past, c.save, c.streams, c.layer, c.start, c.from, r.outputs, r.off_one, r.off_many, r.nonfinite, r.worst);
++    }
++    printf("runs %zu, longest walk %zu rows, outputs %zu: %zu past one BF16 unit (%.4f%%), %zu past two, %zu nonfinite, worst %.3f units\n",
++           runs, max_rows, total.outputs, total.off_one, 100.0 * total.off_one / std::max<size_t>(total.outputs, 1), total.off_many,
++           total.nonfinite, total.worst);
++    printf("commit: %zu codes (%zu apart, %.4f%%), %zu values off their row (%zu), %zu scales (%zu apart), %zu sink bytes (%zu apart)\n",
++           total.codes, total.code_miss, 100.0 * total.code_miss / std::max<size_t>(total.codes, 1), total.values, total.value_miss,
++           total.scales, total.scale_miss, total.sinks, total.sink_miss);
++    printf("anchor values %zu (%zu past two units), single-path bytes %zu (%zu apart), saved block values %zu (%zu apart)\n",
++           total.anchors, total.anchor_miss, singles, single_miss, saved, save_miss);
++    // Codes, scales and sink bytes may differ where FP32 sums order differently: one value in ten thousand at most.
++    const bool ok = total.nonfinite == 0 && total.off_many == 0 && total.off_one * 100 <= total.outputs &&
++                    total.code_miss * 10000 <= total.codes && total.value_miss * 10000 <= total.values &&
++                    total.scale_miss * 10000 <= total.scales && total.sink_miss * 10000 <= total.sinks &&
++                    total.anchor_miss <= 16 && single_miss == 0 && save_miss == 0 && total.outputs > 1000000;
++    printf("%s\n", ok ? "PASS" : "FAIL");
++    return ok ? 0 : 1;
++}
+diff --git a/zig/tests/inkling2_ring_ref.cpp b/zig/tests/inkling2_ring_ref.cpp
+new file mode 100644
+index 000000000..fc91947b8
+--- /dev/null
++++ b/zig/tests/inkling2_ring_ref.cpp
+@@ -0,0 +1,412 @@
++// The reference of inkling2_ring_live.cu in float64 over BF16-valued rows; the host compiler builds it alone.
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <vector>
++// The ring's layout and FP8 codes as the host sees them.
++#include "inkling2_ring_ref.h"
++#include "../kernels/cuda/inkling2/dflash_ring.cuh"
++
++namespace ref {
++namespace {
++float of_bits(unsigned short h) {
++    const unsigned u = (unsigned)h << 16;
++    float f;
++    std::memcpy(&f, &u, 4);
++    return f;
++}
++
++// The nearest BF16 to a float (ties to even, NaN kept), back as a float.
++float rounded(float x) {
++    unsigned u;
++    std::memcpy(&u, &x, 4);
++    if ((u & 0x7fffffffu) > 0x7f800000u) return x;
++    u += 0x7fffu + ((u >> 16) & 1u);
++    u &= 0xffff0000u;
++    float f;
++    std::memcpy(&f, &u, 4);
++    return f;
++}
++
++// A BF16 value's unit in the last place at `x`.
++double ulp(double x) { return std::pow(2.0, std::floor(std::log2(std::max(std::fabs(x), std::pow(2.0, -126.0)))) - 7.0); }
++
++// One head's row of a walk: a stored row under its scale (a key turned by its distance), or one that arrives whole.
++void row(const unsigned char* slot, const unsigned char* state, const unsigned short* block_k, const unsigned short* block_v,
++         const Case& c, const Walk& w, long long start, long long n, int kh, bool key, const float* freq, std::vector<float>& out) {
++    out.assign(HD, 0.f);
++    const unsigned short* source = nullptr;
++    if (n < w.n_store) {
++        const bool in_sink = n < w.n_sink;
++        const long long i = n - w.n_sink;
++        const unsigned pos = in_sink ? (unsigned)n : (unsigned)(start - w.lc + i), rowi = pos & (unsigned)(c.width - 1);
++        const unsigned char* base = slot + c.layer * block_bytes(c);
++        const unsigned char* codes = base + ring_code_at(key ? 0u : 1u, in_sink, kh, rowi, c.width);
++        float sc = 0;
++        std::memcpy(&sc, base + ring_scale_at(key ? 0u : 1u, in_sink, kh, rowi, c.width), 4);
++        if (!key) {
++            for (int d = 0; d < HD; ++d) out[d] = rounded(ring_e4m3(codes[d]) * sc);
++            return;
++        }
++        // The kernel's angle: the block's float angle less a distance, a sink row's one block below a ring row's.
++        const long long behind = in_sink ? w.lc + w.n_sink - n : w.lc - i;
++        for (int d = 0; d < 64; ++d) {
++            const float a = rounded(ring_e4m3(codes[d]) * sc), b = rounded(ring_e4m3(codes[64 + d]) * sc);
++            const double angle = (double)((float)start * freq[d]) - (double)behind * freq[d];
++            const double cs = std::cos(angle), sn = std::sin(angle);
++            out[d] = rounded(a * cs - b * sn);
++            out[64 + d] = rounded(b * cs + a * sn);
++        }
++        return;
++    }
++    if (n < w.n_store + w.n_anchor) {
++        source = reinterpret_cast<const unsigned short*>(slot + LAYERS * block_bytes(c) + c.layer * 4 * KVW) + (key ? 0 : KVW);
++    } else if (n < w.n_past_end) {
++        source = reinterpret_cast<const unsigned short*>(state) + c.layer * 2 * COMMIT * KVW + (n - w.n_store - w.n_anchor) * KVW +
++                 (key ? 0 : COMMIT * KVW);
++    } else {
++        source = (key ? block_k : block_v) + (n - w.n_past_end) * KVW;
++    }
++    for (int d = 0; d < HD; ++d) out[d] = of_bits(source[kh * HD + d]);
++}
++}  // namespace
++
++Walk walk_of(const Case& c, long long start, long long from, bool root) {
++    Walk w{};
++    long long lc = start < c.width ? start : c.width, gap = start > from ? start - from : 0;
++    if (gap < lc) lc = gap;
++    w.lc = lc;
++    w.n_sink = (c.sink != 0 && root) ? std::min<long long>(c.sink, start - lc) : 0;
++    w.n_ring = lc > 0 ? lc - 1 : 0;
++    w.n_anchor = lc > 0 ? 1 : 0;
++    w.n_store = w.n_sink + w.n_ring;
++    w.n_past_end = w.n_store + w.n_anchor + c.past;
++    w.T = w.n_past_end + c.rows;
++    return w;
++}
++
++size_t block_bytes(const Case& c) { return c.sink != 0 ? ring_block(c.width) : ring_bytes(c.width); }
++size_t slot_bytes(const Case& c) { return LAYERS * (block_bytes(c) + 4 * KVW); }
++
++void commit(const Case& c, size_t rows, size_t ring_from, const unsigned short* raw, const unsigned short* kn, const long long* pos,
++            const int* owner, const unsigned char* last, const unsigned char* slots, const float* freq, Counts& k) {
++    for (int kv = 0; kv < 2; ++kv)
++        for (size_t i = 0; i < rows; ++i) {
++            const unsigned char* slot = slots + owner[i] * slot_bytes(c);
++            const unsigned char* base = slot + c.layer * block_bytes(c);
++            const unsigned short* row_bits = raw + i * 2 * KVW + kv * KVW;
++            const bool enters = c.sink != 0 && pos[i] < c.sink, in_ring = i >= ring_from;
++            const unsigned rrow = (unsigned)(pos[i] & (c.width - 1)), srow = (unsigned)pos[i];
++            for (int kh = 0; kh < KVH; ++kh) {
++                float value[HD], top = 0;
++                for (int d = 0; d < HD; ++d) value[d] = of_bits(row_bits[kh * HD + d]);
++                if (kv == 0) {
++                    // The key's RMS normalization, as normRope rounds it: one FP32 scale, each product to BF16.
++                    float square = 0;
++                    for (int d = 0; d < HD; ++d) square += value[d] * value[d];
++                    const float rinv = (float)(1.0 / std::sqrt((double)square / HD + EPS));
++                    for (int d = 0; d < HD; ++d) value[d] = rounded(of_bits(kn[c.layer * HD + d]) * rounded(value[d] * rinv));
++                }
++                for (int d = 0; d < HD; ++d) top = std::isfinite(value[d]) ? std::max(top, std::fabs(value[d])) : INFINITY;
++                const float sc = ring_scale(top);
++                unsigned char want[HD];
++                for (int d = 0; d < HD; ++d) want[d] = (unsigned char)ring_code(value[d] / sc);
++                if (in_ring) {
++                    const unsigned char* codes = base + ring_code_at(kv, false, kh, rrow, c.width);
++                    float got = 0;
++                    std::memcpy(&got, base + ring_scale_at(kv, false, kh, rrow, c.width), 4);
++                    k.scales++;
++                    if (!std::isfinite(got) || !std::isfinite(sc)) {
++                        k.nonfinite++;
++                        k.scale_miss++;
++                    } else if (std::fabs(got - sc) > 1e-5 * sc) {
++                        k.scale_miss++;
++                    }
++                    for (int d = 0; d < HD; ++d) {
++                        k.codes++;
++                        k.code_miss += codes[d] != want[d];
++                        k.values++;
++                        const float got_v = rounded(ring_e4m3(codes[d]) * got);
++                        if (!std::isfinite(got_v) || !std::isfinite(value[d])) {
++                            k.nonfinite++;
++                            k.value_miss++;
++                        } else if (std::fabs(got_v - value[d]) > 0.08 * std::fabs(value[d]) + 1e-6) {
++                            k.value_miss++;
++                        }
++                    }
++                }
++                if (enters) {
++                    // A sink row is the ring row of a position below the sink count, kept a second time.
++                    const unsigned char* copy = base + ring_code_at(kv, true, kh, srow, c.width);
++                    float sink_sc = 0;
++                    std::memcpy(&sink_sc, base + ring_scale_at(kv, true, kh, srow, c.width), 4);
++                    if (!std::isfinite(sink_sc) || !std::isfinite(sc)) {
++                        k.nonfinite++;
++                        k.scale_miss++;
++                    }
++                    for (int d = 0; d < HD; ++d) {
++                        k.sinks++;
++                        k.sink_miss += copy[d] != want[d];
++                        if (!std::isfinite(value[d])) {
++                            k.nonfinite++;
++                            k.sink_miss++;
++                        }
++                    }
++                }
++                if (last[i]) {
++                    // The anchor keeps the key turned at its position, and the raw value.
++                    const unsigned short* kept = reinterpret_cast<const unsigned short*>(slot + LAYERS * block_bytes(c) + c.layer * 4 * KVW) + kh * HD;
++                    const double tol = 2.0 * ulp(top) + 1e-9;
++                    for (int d = 0; d < 64; ++d) {
++                        const float angle = (float)pos[i] * freq[d];
++                        const double cs = std::cos((double)angle), sn = std::sin((double)angle);
++                        const double got0 = (double)of_bits(kept[kv * KVW + d]);
++                        const double got1 = (double)of_bits(kept[kv * KVW + 64 + d]);
++                        const double want0 = kv ? (double)value[d] : (double)value[d] * cs - (double)value[64 + d] * sn;
++                        const double want1 = kv ? (double)value[64 + d] : (double)value[64 + d] * cs + (double)value[d] * sn;
++                        k.anchors += 2;
++                        if (!std::isfinite(got0) || !std::isfinite(want0) || !std::isfinite(tol)) {
++                            k.nonfinite++;
++                            k.anchor_miss++;
++                        } else if (std::fabs(got0 - want0) > tol) {
++                            k.anchor_miss++;
++                        }
++                        if (!std::isfinite(got1) || !std::isfinite(want1) || !std::isfinite(tol)) {
++                            k.nonfinite++;
++                            k.anchor_miss++;
++                        } else if (std::fabs(got1 - want1) > tol) {
++                            k.anchor_miss++;
++                        }
++                    }
++                }
++            }
++        }
++}
++
++void walk(const Case& c, const Walk& w, long long start, const unsigned char* slot, const unsigned char* state,
++          const unsigned short* block_k, const unsigned short* block_v, const unsigned short* q, const float* freq,
++          const unsigned short* out, Counts& k) {
++    std::vector<std::vector<float>> keys((size_t)w.T * KVH), values((size_t)w.T * KVH);
++    for (long long n = 0; n < w.T; ++n)
++        for (int kh = 0; kh < KVH; ++kh) {
++            row(slot, state, block_k, block_v, c, w, start, n, kh, true, freq, keys[(size_t)n * KVH + kh]);
++            row(slot, state, block_k, block_v, c, w, start, n, kh, false, freq, values[(size_t)n * KVH + kh]);
++        }
++    const float scale = 1.0f / std::sqrt((float)HD);
++    for (int j = 0; j < c.rows; ++j)
++        for (int qh = 0; qh < QH; ++qh) {
++            std::vector<double> scores((size_t)w.T), acc(HD, 0.0);
++            double top = -INFINITY, mass = 0;
++            bool bad_row = false;
++            for (long long n = 0; n < w.T; ++n) {
++                // C_{m-1} never sees D_m: a masked row has no score.
++                if (c.semi && j < 8 && n >= w.n_past_end + 8) {
++                    scores[(size_t)n] = -INFINITY;
++                    continue;
++                }
++                double dot = 0;
++                for (int d = 0; d < HD; ++d)
++                    dot += (double)(of_bits(q[j * QH * HD + qh * HD + d]) * scale) * keys[(size_t)n * KVH + qh / 4][d];
++                if (!std::isfinite(dot)) bad_row = true;
++                scores[(size_t)n] = dot;
++                top = std::max(top, dot);
++            }
++            if (w.T > 0 && !std::isfinite(top)) bad_row = true;
++            for (long long n = 0; n < w.T; ++n) {
++                if (scores[(size_t)n] == -INFINITY) continue;
++                const double p = std::exp(scores[(size_t)n] - top);
++                mass += p;
++                for (int d = 0; d < HD; ++d) acc[d] += p * values[(size_t)n * KVH + qh / 4][d];
++            }
++            if (!std::isfinite(mass) || (w.T > 0 && !(mass > 0.0))) bad_row = true;
++            // A gap is counted in the units of the row's largest value: a value near zero has no unit of its own.
++            double peak = 0;
++            for (int d = 0; d < HD; ++d) {
++                const double want = mass > 0 ? acc[d] / mass : 0.0;
++                if (!std::isfinite(want)) bad_row = true;
++                else peak = std::max(peak, std::fabs(want));
++            }
++            const double unit = ulp(peak);
++            if (!std::isfinite(unit) || !(unit > 0.0)) bad_row = true;
++            for (int d = 0; d < HD; ++d) {
++                const double got = (double)of_bits(out[j * QH * HD + qh * HD + d]);
++                const double want = mass > 0 ? acc[d] / mass : 0.0;
++                k.outputs++;
++                if (bad_row || !std::isfinite(got) || !std::isfinite(want)) {
++                    k.nonfinite++;
++                    k.off_one++;
++                    k.off_many++;
++                    k.worst = INFINITY;
++                    continue;
++                }
++                const double gap = std::fabs(got - want) / unit;
++                if (!std::isfinite(gap)) {
++                    k.nonfinite++;
++                    k.off_one++;
++                    k.off_many++;
++                    k.worst = INFINITY;
++                    continue;
++                }
++                k.off_one += gap > 1.0 + 1e-9;
++                k.off_many += gap > 2.0 + 1e-9;
++                k.worst = std::max(k.worst, (float)gap);
++            }
++        }
++}
++}  // namespace ref
++
++#ifdef INK2D_RING_REF_SELFTEST
++#include <cstdio>
++#include <cstdlib>
++#include <limits>
++namespace {
++unsigned short to_bits(float x) {
++    unsigned u = 0;
++    std::memcpy(&u, &x, 4);
++    if ((u & 0x7fffffffu) > 0x7f800000u) return (unsigned short)((u >> 16) | 0x40u);
++    u += 0x7fffu + ((u >> 16) & 1u);
++    return (unsigned short)(u >> 16);
++}
++void check(bool cond, const char* msg) {
++    if (!cond) {
++        std::fprintf(stderr, "FAIL: %s\n", msg);
++        std::exit(1);
++    }
++}
++}  // namespace
++
++int main() {
++    using namespace ref;
++    const Case c{128, 64, 2, 0, 0, 1, 0, 200, 0, true, false};
++    const Walk w = walk_of(c, c.start, c.from, c.root);
++    check(w.lc == 128 && w.n_sink == 64 && w.n_ring == 127 && w.n_anchor == 1, "walk geometry");
++    std::vector<float> freq(64);
++    for (int d = 0; d < 64; ++d) freq[d] = (float)std::pow(10000.0, -d / 64.0);
++    std::vector<unsigned short> raw((size_t)c.start * 2 * KVW), kn(LAYERS * HD, to_bits(1.0f));
++    for (size_t i = 0; i < raw.size(); ++i) raw[i] = to_bits((float)((int)(i % 19) - 9) * 0.125f);
++    std::vector<long long> pos((size_t)c.start);
++    std::vector<int> owner((size_t)c.start, 0);
++    std::vector<unsigned char> last((size_t)c.start, 0), slot(slot_bytes(c), 0);
++    for (long long i = 0; i < c.start; ++i) pos[(size_t)i] = i;
++    last[(size_t)c.start - 1] = 1;
++    // Populate slot from the host mirror: FP8 ring, sink copy, and rotated exact anchor.
++    for (int kv = 0; kv < 2; ++kv)
++        for (long long i = 0; i < c.start; ++i) {
++            unsigned char* base = slot.data() + c.layer * block_bytes(c);
++            const unsigned short* row_bits = raw.data() + (size_t)i * 2 * KVW + kv * KVW;
++            for (int kh = 0; kh < KVH; ++kh) {
++                float val[HD], top = 0;
++                for (int d = 0; d < HD; ++d) {
++                    unsigned u = (unsigned)row_bits[kh * HD + d] << 16;
++                    std::memcpy(&val[d], &u, 4);
++                }
++                if (kv == 0) {
++                    float sq = 0;
++                    for (int d = 0; d < HD; ++d) sq += val[d] * val[d];
++                    const float rinv = (float)(1.0 / std::sqrt((double)sq / HD + EPS));
++                    for (int d = 0; d < HD; ++d) {
++                        unsigned u = (unsigned)to_bits(val[d] * rinv) << 16;
++                        std::memcpy(&val[d], &u, 4);
++                    }
++                }
++                for (int d = 0; d < HD; ++d) top = std::max(top, std::fabs(val[d]));
++                const float sc = ring_scale(top);
++                unsigned char* rc = base + ring_code_at(kv, false, kh, (unsigned)(i & 127), c.width);
++                std::memcpy(base + ring_scale_at(kv, false, kh, (unsigned)(i & 127), c.width), &sc, 4);
++                for (int d = 0; d < HD; ++d) rc[d] = (unsigned char)ring_code(val[d] / sc);
++                if (i < c.sink) {
++                    std::memcpy(base + ring_code_at(kv, true, kh, (unsigned)i, c.width), rc, HD);
++                    std::memcpy(base + ring_scale_at(kv, true, kh, (unsigned)i, c.width), &sc, 4);
++                }
++                if (last[(size_t)i]) {
++                    unsigned short* kept = reinterpret_cast<unsigned short*>(slot.data() + LAYERS * block_bytes(c)) + kh * HD;
++                    for (int d = 0; d < 64; ++d) {
++                        const double a = (double)((float)i * freq[d]), cs = std::cos(a), sn = std::sin(a);
++                        kept[kv * KVW + d] = to_bits(kv ? val[d] : (float)(val[d] * cs - val[64 + d] * sn));
++                        kept[kv * KVW + 64 + d] = to_bits(kv ? val[64 + d] : (float)(val[64 + d] * cs + val[d] * sn));
++                    }
++                }
++            }
++        }
++    const size_t ring_from = (size_t)(c.start - c.width);
++    Counts ok_c;
++    commit(c, (size_t)c.start, ring_from, raw.data(), kn.data(), pos.data(), owner.data(), last.data(), slot.data(), freq.data(), ok_c);
++    check(ok_c.nonfinite == 0 && ok_c.scale_miss == 0 && ok_c.code_miss == 0 && ok_c.sink_miss == 0 && ok_c.anchor_miss == 0, "clean commit");
++    // Build exact finite attention output via constant V=0.5 so walk output is exactly 0.5 everywhere.
++    std::vector<unsigned short> bk((size_t)c.rows * KVW, to_bits(0.25f)), bv((size_t)c.rows * KVW, to_bits(0.5f));
++    std::vector<unsigned short> q((size_t)c.rows * QH * HD, to_bits(0.25f)), out((size_t)c.rows * QH * HD, to_bits(0.5f));
++    // Overwrite all stored V rows in slot with constant 0.5 (code 1.0, scale 0.5) so softmax output is exact 0.5.
++    const float half = 0.5f;
++    const unsigned char one_code = (unsigned char)ring_code(1.0f);
++    for (int kh = 0; kh < KVH; ++kh) {
++        for (int r = 0; r < c.width; ++r) {
++            std::memset(slot.data() + ring_code_at(1, false, kh, (unsigned)r, c.width), one_code, HD);
++            std::memcpy(slot.data() + ring_scale_at(1, false, kh, (unsigned)r, c.width), &half, 4);
++        }
++        for (int r = 0; r < c.sink; ++r) {
++            std::memset(slot.data() + ring_code_at(1, true, kh, (unsigned)r, c.width), one_code, HD);
++            std::memcpy(slot.data() + ring_scale_at(1, true, kh, (unsigned)r, c.width), &half, 4);
++        }
++        unsigned short* kept = reinterpret_cast<unsigned short*>(slot.data() + LAYERS * block_bytes(c)) + kh * HD + KVW;
++        for (int d = 0; d < HD; ++d) kept[d] = to_bits(0.5f);
++    }
++    Counts clean_w;
++    walk(c, w, c.start, slot.data(), nullptr, bk.data(), bv.data(), q.data(), freq.data(), out.data(), clean_w);
++    check(clean_w.nonfinite == 0 && clean_w.off_one == 0 && clean_w.off_many == 0 && clean_w.outputs > 0, "clean walk");
++    // Negative 1: all-NaN and single-NaN attention outputs fail unconditionally.
++    std::vector<unsigned short> nan_out(out.size(), 0x7fc0u);
++    Counts c_all_nan, c_one_nan, c_inf_out;
++    walk(c, w, c.start, slot.data(), nullptr, bk.data(), bv.data(), q.data(), freq.data(), nan_out.data(), c_all_nan);
++    check(c_all_nan.nonfinite == out.size() && c_all_nan.off_many == out.size() && !std::isfinite(c_all_nan.worst), "all-NaN out");
++    std::vector<unsigned short> one_nan = out;
++    one_nan[17] = 0x7fc0u;
++    walk(c, w, c.start, slot.data(), nullptr, bk.data(), bv.data(), q.data(), freq.data(), one_nan.data(), c_one_nan);
++    check(c_one_nan.nonfinite == 1 && c_one_nan.off_many == 1, "single-NaN out");
++    std::vector<unsigned short> inf_out = out;
++    inf_out[0] = 0x7f80u;
++    walk(c, w, c.start, slot.data(), nullptr, bk.data(), bv.data(), q.data(), freq.data(), inf_out.data(), c_inf_out);
++    check(c_inf_out.nonfinite == 1 && c_inf_out.off_many == 1, "Inf out");
++    // Negative 2: NaN in reference (query) fails walk unconditionally.
++    std::vector<unsigned short> nan_q = q;
++    nan_q[0] = 0x7fc0u;
++    Counts c_nan_ref;
++    walk(c, w, c.start, slot.data(), nullptr, bk.data(), bv.data(), nan_q.data(), freq.data(), out.data(), c_nan_ref);
++    check(c_nan_ref.nonfinite >= HD && c_nan_ref.off_many >= HD, "NaN reference");
++    // Negative 3: NaN in scale and anchor fail commit unconditionally.
++    std::vector<unsigned char> bad_slot = slot;
++    const float qnan = std::numeric_limits<float>::quiet_NaN();
++    std::memcpy(bad_slot.data() + ring_scale_at(0, false, 0, 0, c.width), &qnan, 4);
++    reinterpret_cast<unsigned short*>(bad_slot.data() + LAYERS * block_bytes(c))[0] = 0x7fc0u;
++    Counts c_bad_commit;
++    commit(c, (size_t)c.start, ring_from, raw.data(), kn.data(), pos.data(), owner.data(), last.data(), bad_slot.data(), freq.data(), c_bad_commit);
++    check(c_bad_commit.nonfinite > 0 && c_bad_commit.scale_miss > 0 && c_bad_commit.anchor_miss > 0, "NaN scale/anchor");
++    // Full-width W=2048+0 selftest: geometry, exact slot bytes (21,647,360 B), clean walk and NaN gate.
++    {
++        const Case c2{2048, 0, 2, 0, 0, 1, 0, 2100, 0, true, false};
++        const Walk w2 = walk_of(c2, c2.start, c2.from, c2.root);
++        check(w2.lc == 2048 && w2.n_sink == 0 && w2.n_ring == 2047 && w2.n_anchor == 1, "W=2048+0 walk geometry");
++        check(slot_bytes(c2) == 21647360u, "W=2048+0 slot_bytes");
++        std::vector<unsigned char> slot2(slot_bytes(c2), 0);
++        for (int kh = 0; kh < KVH; ++kh) {
++            for (int r = 0; r < c2.width; ++r) {
++                std::memset(slot2.data() + ring_code_at(0, false, kh, (unsigned)r, c2.width), one_code, HD);
++                std::memcpy(slot2.data() + ring_scale_at(0, false, kh, (unsigned)r, c2.width), &half, 4);
++                std::memset(slot2.data() + ring_code_at(1, false, kh, (unsigned)r, c2.width), one_code, HD);
++                std::memcpy(slot2.data() + ring_scale_at(1, false, kh, (unsigned)r, c2.width), &half, 4);
++            }
++            unsigned short* kept = reinterpret_cast<unsigned short*>(slot2.data() + LAYERS * block_bytes(c2)) + kh * HD;
++            for (int d = 0; d < HD; ++d) {
++                kept[d] = to_bits(0.25f);
++                kept[KVW + d] = to_bits(0.5f);
++            }
++        }
++        Counts w2_ok, w2_nan;
++        walk(c2, w2, c2.start, slot2.data(), nullptr, bk.data(), bv.data(), q.data(), freq.data(), out.data(), w2_ok);
++        check(w2_ok.nonfinite == 0 && w2_ok.off_one == 0 && w2_ok.off_many == 0 && w2_ok.outputs == out.size(), "W=2048+0 clean walk");
++        walk(c2, w2, c2.start, slot2.data(), nullptr, bk.data(), bv.data(), q.data(), freq.data(), one_nan.data(), w2_nan);
++        check(w2_nan.nonfinite == 1 && w2_nan.off_many == 1, "W=2048+0 NaN gate");
++    }
++    std::printf("PASS: inkling2_ring_ref selftest (W=128+64 & W=2048+0 clean + NaN/Inf/ref/scale/anchor negative gates)\n");
++    return 0;
++}
++#endif
+diff --git a/zig/tests/inkling2_ring_ref.h b/zig/tests/inkling2_ring_ref.h
+new file mode 100644
+index 000000000..04e5aa8a0
+--- /dev/null
++++ b/zig/tests/inkling2_ring_ref.h
+@@ -0,0 +1,43 @@
++// The float64 reference of the serving ring's device test: what one pass holds, and what the reference counted.
++#ifndef INK2D_RING_REF_H
++#define INK2D_RING_REF_H
++#include <cstddef>
++namespace ref {
++constexpr int HD = 128, KVH = 8, QH = 32, CH = 16, KVW = KVH * HD, LAYERS = 5, COMMIT = 16;
++// A stream's commit state the walk reads, in BF16 values: every layer's committed keys, then their values.
++constexpr int STATE_ROWS = LAYERS * 2 * COMMIT * KVW;
++constexpr float EPS = 1e-6f;
++
++// One pass to check: a ring of `width` slots with or without its sink, streams at their frontiers, one layer.
++struct Case {
++    int width, sink, rows, past, save, streams, layer;
++    long long start, from;
++    bool root, semi;
++};
++
++struct Counts {
++    size_t outputs = 0, off_one = 0, off_many = 0, codes = 0, code_miss = 0, values = 0, value_miss = 0;
++    size_t scales = 0, scale_miss = 0, sinks = 0, sink_miss = 0, anchors = 0, anchor_miss = 0, nonfinite = 0;
++    float worst = 0;
++};
++
++// The walk the kernel takes, in its order: sink, ring, anchor, committed blocks, then the pass's rows.
++struct Walk {
++    long long lc, n_sink, n_ring, n_anchor, n_store, n_past_end, T;
++};
++
++Walk walk_of(const Case& c, long long start, long long from, bool root);
++size_t block_bytes(const Case& c);
++size_t slot_bytes(const Case& c);
++
++// Every committed row against a host mirror of the commit; the rows before `ring_from` are a prompt's head, sink only.
++void commit(const Case& c, size_t rows, size_t ring_from, const unsigned short* raw, const unsigned short* kn,
++            const long long* pos, const int* owner, const unsigned char* last, const unsigned char* slots, const float* freq,
++            Counts& k);
++
++// One stream's pass against a float64 attention over the BF16-valued rows the kernel stages.
++void walk(const Case& c, const Walk& w, long long start, const unsigned char* slot, const unsigned char* state,
++          const unsigned short* block_k, const unsigned short* block_v, const unsigned short* q, const float* freq,
++          const unsigned short* out, Counts& k);
++}  // namespace ref
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

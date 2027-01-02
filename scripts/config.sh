@@ -86,22 +86,50 @@ DRAFTS="${DRAFTS:-1}"
 # DRAFTER=dflash2 (default): incoai/Inkling-2-Mini-DFlash2 (Apache-2.0), a block-diffusion draft model at a pinned
 # revision, fetched into DRAFTER_DIR by scripts/fetch.sh and SHA-256 checked, mounted read-only at /models/draft.
 # DRAFTER=dspark: the checkpoint's own DSpark head (mtp.safetensors), as before.
+# DRAFTER=temet: plotarmordev/Temet-Inkling-2-Mini (Apache-2.0), a Semi-AR block-causal DFlash2 draft model that
+# patches 0055-0060 serve: five layers, taps 5/23/41/48 and up to three 8-token blocks a pass. Its three files are
+# SHA-256 checked, so the revision is free; revision r1 is a second variant of the same repository, tuned for short chat
+# instead of long context, with its own default folder (DRAFTER_REV=r1).
 DRAFTER="${DRAFTER:-dflash2}"
-[[ "$DRAFTER" =~ ^(dflash2|dspark)$ ]] || { echo "DRAFTER is dflash2 or dspark, not $DRAFTER" >&2; exit 1; }
-DRAFTER_DIR="${DRAFTER_DIR:-$HOME/models/hf/Inkling-2-Mini-DFlash2}"
-DRAFTER_REPO="${DRAFTER_REPO:-incoai/Inkling-2-Mini-DFlash2}"
-DRAFTER_REV="${DRAFTER_REV:-4f9088ea66c21f2b99ed657d1941c306b03e84d2}"
+[[ "$DRAFTER" =~ ^(dflash2|dspark|temet)$ ]] || { echo "DRAFTER is dflash2, dspark or temet, not $DRAFTER" >&2; exit 1; }
 DRAFTER_NAME="model.safetensors"
-DRAFTER_SHA256="${DRAFTER_SHA256:-217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee}"
+# windows\config.ps1 reads its pins from this file and keeps the last KEY="${KEY:-value}" line of each: the stock
+# values must stay the last DRAFTER_REPO, DRAFTER_REV and DRAFTER_SHA256 assignments.
+if [[ "$DRAFTER" == temet ]]; then
+  DRAFTER_REPO="${DRAFTER_REPO:-plotarmordev/Temet-Inkling-2-Mini}"
+  DRAFTER_REV="${DRAFTER_REV:-main}"
+  # Each revision gets its own default folder, so switching revisions never reuses the other one's files.
+  case "$DRAFTER_REV" in
+    main) TEMET_DIR="$HOME/models/hf/Temet-Inkling-2-Mini" ;;
+    *) TEMET_DIR="$HOME/models/hf/Temet-Inkling-2-Mini-$DRAFTER_REV" ;;
+  esac
+  DRAFTER_DIR="${DRAFTER_DIR:-$TEMET_DIR}"
+  if [[ -z "${DRAFTER_SHA256:-}" ]]; then
+    case "$DRAFTER_REV" in
+      main) DRAFTER_SHA256="42e2e6eb1cc7ae4fb3a0258b70fa28c91eb11721a645082f4c088fa481623ad7" ;;
+      r1) DRAFTER_SHA256="338004a039e3fd5acdc42773bddccc4df45df6110de45f96164b509231853ebd" ;;
+      *) { echo "DRAFTER_SHA256 is model.safetensors's SHA-256 at plotarmordev/Temet-Inkling-2-Mini revision $DRAFTER_REV; set it" >&2; exit 1; } ;;
+    esac
+  fi
+  # the folder's other two files: the config and the 64K hot-vocabulary list the Metal loaders read
+  TEMET_CONFIG_SHA256="${TEMET_CONFIG_SHA256:-5577af64fb1dbf56ab89057f9a9e92d652773fd7d6e683bf39b018088d2b7f8d}"
+  TEMET_HOTVOCAB_NAME="hot_vocab_64k_v2.json"
+  TEMET_HOTVOCAB_SHA256="${TEMET_HOTVOCAB_SHA256:-662a2e25ca54518fc3dd32d29442effdb1e3eff9d1db9f527b1dac2bfe30fe3a}"
+else
+  DRAFTER_DIR="${DRAFTER_DIR:-$HOME/models/hf/Inkling-2-Mini-DFlash2}"
+  DRAFTER_REPO="${DRAFTER_REPO:-incoai/Inkling-2-Mini-DFlash2}"
+  DRAFTER_REV="${DRAFTER_REV:-4f9088ea66c21f2b99ed657d1941c306b03e84d2}"
+  DRAFTER_SHA256="${DRAFTER_SHA256:-217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee}"
+fi
 DRAFTER_MOUNT=/models/draft
 DRAFTER_FETCH="${DRAFTER_FETCH:-1}"   # scripts/prepare.sh runs scripts/fetch.sh drafter when the folder is incomplete
-DFLASH2=0; [[ "$DRAFTS" == 1 && "$DRAFTER" == dflash2 ]] && DFLASH2=1
+DFLASH2=0; [[ "$DRAFTS" == 1 && "$DRAFTER" =~ ^(dflash2|temet)$ ]] && DFLASH2=1
 # What loading takes of MemAvailable: the engine reported "model 22.82 GiB" with no drafter (2026-11-22). The DSpark
 # drafter adds its 0.6 GiB of weights, a 0.1 GiB folded head and its scratch; DFlash2 1.67 GiB (FP8 layers, an NVFP4 target
 # head copy, the selector's codebooks and scratch; "model 26.18 GiB" with 4 streams of 32k and an FP8 head, 2026-11-24); the
 # vision tower (VISION=1) 0.6 GiB. PROVISIONAL.
 if [[ "$DFLASH2" == 1 ]]; then WEIGHTS_GIB="${WEIGHTS_GIB:-27}"; else WEIGHTS_GIB="${WEIGHTS_GIB:-25}"; fi
-drafts_label() { if [[ "$DRAFTS" != 1 ]]; then echo off; elif [[ "$DRAFTER" == dflash2 ]]; then echo DFlash2; else echo DSpark; fi; }
+drafts_label() { if [[ "$DRAFTS" != 1 ]]; then echo off; elif [[ "$DRAFTER" == temet ]]; then echo Temet; elif [[ "$DRAFTER" == dflash2 ]]; then echo DFlash2; else echo DSpark; fi; }
 # VISION=1 loads the checkpoint's inkling2_vision tower (--vision, ~0.6 GiB of bf16 weights) for image inputs (PNG,
 # JPEG, WebP). VISION_URLS=1 also lets image_url fetch http(s) URLs (data: URLs always work). VISION_MAX_IMAGES and
 # VISION_IMAGE_TOKENS (an image's token budget, engine default 4096) are passed when set.
@@ -149,6 +177,15 @@ export TF_INKLING2_PREFILL_TC="${TF_INKLING2_PREFILL_TC:-1}"
 # agreement with exact bf16 96.18%, qeval easy 240/240 & hard 239/240 parity, 200k needle 3/3 pass.
 # TF_INKLING2_ATTN_FP8_TC=0 serves exact BF16-activation prompt attention projections.
 export TF_INKLING2_ATTN_FP8_TC="${TF_INKLING2_ATTN_FP8_TC:-1}"
+# DRAFTER=temet: the two opt-in switches the Temet drafter is served with, each 0 to turn off: the NVFP4 backbone
+# (about 0.87 GB less drafter memory on sm_121) and the low-sync Semi-AR passes. The 64K hot-vocabulary draft head is
+# on by default for every drafter. A greedy reply is the same with all of them on or off: the drafter only proposes
+# and the target verifies every token. A sampled reply follows the target's distribution exactly, as without a
+# drafter; under block verification its tokens depend on the drafter's proposals, as they do for any draft model.
+if [[ "$DRAFTER" == temet && "$DRAFTS" == 1 ]]; then
+  export TF_INKLING2_DFLASH2_NVFP4="${TF_INKLING2_DFLASH2_NVFP4:-1}"
+  export TF_INKLING2_SEMIAR_LOWSYNC="${TF_INKLING2_SEMIAR_LOWSYNC:-1}"
+fi
 # The kit's vLLM serves reasoning in a `reasoning` field (its inkling reasoning parser); TensorFold names it
 # reasoning_content. For Derisked both are sent (TF_REASONING_FIELD: reasoning_content, reasoning or both).
 if [[ "$RERISKED" == 1 ]]; then export TF_REASONING_FIELD="${TF_REASONING_FIELD:-both}"; fi
@@ -199,8 +236,11 @@ die()  { printf '%s[%s] ERROR:%s %s\n' "$(_c 2 '1;31')" "$(basename "$0")" "$(_c
 # size and mtime of the weight files (and the DFlash2 draft's): a change makes prepare.sh hash them again
 weights_stamp() {
   local f out=""
+  # the Temet variants' files differ only in content (same sizes), so the expected revision and hashes are part of the stamp
+  [[ "$DRAFTER" == temet ]] && out+="$DRAFTER_REV $DRAFTER_SHA256 $TEMET_CONFIG_SHA256 $TEMET_HOTVOCAB_SHA256 "
   local -a files=("$MODEL_DIR/$SHARD_NAME" "$MODEL_DIR/$MTP_NAME")
   [[ "$DFLASH2" == 1 ]] && files+=("$DRAFTER_DIR/$DRAFTER_NAME")
+  [[ "$DRAFTER" == temet ]] && files+=("$DRAFTER_DIR/config.json" "$DRAFTER_DIR/$TEMET_HOTVOCAB_NAME")
   for f in "${files[@]}"; do
     out+="$(stat -c '%s %Y' "$f" 2>/dev/null || echo missing) "
   done
