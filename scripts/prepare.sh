@@ -193,7 +193,7 @@ if [[ "$DFLASH2" == 1 ]]; then
 sys.exit(0 if c.get("architecture")=="SemiARBlockCausalDFlash2" and c.get("num_hidden_layers")==5 and c.get("hidden_size")==2304
   and c.get("intermediate_size")==6912 and d.get("target_layer_ids")==[5,23,41,48] and d.get("mini_block_size")==8
   else "not the Inkling-2-Mini Temet DFlash2 draft")' "$DRAFTER_DIR/config.json" ||
-      die "$DRAFTER_DIR/config.json is not plotarmordev/Inkling-2-Mini-Temet-DFlash2's"
+      die "$DRAFTER_DIR/config.json is not plotarmordev/Temet-Inkling-2-Mini's"
     log "Temet draft OK: $DRAFTER_DIR ($DRAFTER_REPO@${DRAFTER_REV:0:12})"
   else
     python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1])); d=c.get("dflash_config") or sys.exit("no dflash_config");

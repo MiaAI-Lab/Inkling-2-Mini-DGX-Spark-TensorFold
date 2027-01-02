@@ -81,8 +81,8 @@ Inkling-2-Mini-DFlash2 (a local folder; not included in this repository or its i
   it is copied, modified or redistributed by this project. DFlash (https://github.com/z-lab/dflash, MIT) is the method
   it follows.
 
-Inkling-2-Mini-Temet-DFlash2 (a local folder; not included in this repository or its image)
-  https://huggingface.co/plotarmordev/Inkling-2-Mini-Temet-DFlash2 by plotarmordev, Apache License, Version 2.0. A
+Temet-Inkling-2-Mini (a local folder; not included in this repository or its image)
+  https://huggingface.co/plotarmordev/Temet-Inkling-2-Mini by plotarmordev, Apache License, Version 2.0. A
   Semi-AR block-causal DFlash2 draft model for Inkling 2 Mini, served when DRAFTER=temet. It follows DFlash
   (https://github.com/z-lab/dflash, MIT) and extends the layout of incoai/Inkling-2-Mini-DFlash2 (Apache License,
   Version 2.0). scripts/fetch.sh downloads it and scripts/prepare.sh checks the SHA-256 of its three files; it is

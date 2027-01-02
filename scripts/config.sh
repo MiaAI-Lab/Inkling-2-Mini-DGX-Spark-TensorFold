@@ -86,7 +86,7 @@ DRAFTS="${DRAFTS:-1}"
 # DRAFTER=dflash2 (default): incoai/Inkling-2-Mini-DFlash2 (Apache-2.0), a block-diffusion draft model at a pinned
 # revision, fetched into DRAFTER_DIR by scripts/fetch.sh and SHA-256 checked, mounted read-only at /models/draft.
 # DRAFTER=dspark: the checkpoint's own DSpark head (mtp.safetensors), as before.
-# DRAFTER=temet: plotarmordev/Inkling-2-Mini-Temet-DFlash2 (Apache-2.0), a Semi-AR block-causal DFlash2 draft model that
+# DRAFTER=temet: plotarmordev/Temet-Inkling-2-Mini (Apache-2.0), a Semi-AR block-causal DFlash2 draft model that
 # patches 0055-0060 serve: five layers, taps 5/23/41/48 and up to three 8-token blocks a pass. Its three files are
 # SHA-256 checked, so the revision is free; revision r1 is a second variant of the same repository, tuned for short chat
 # instead of long context, with its own default folder (DRAFTER_REV=r1).
@@ -96,19 +96,19 @@ DRAFTER_NAME="model.safetensors"
 # windows\config.ps1 reads its pins from this file and keeps the last KEY="${KEY:-value}" line of each: the stock
 # values must stay the last DRAFTER_REPO, DRAFTER_REV and DRAFTER_SHA256 assignments.
 if [[ "$DRAFTER" == temet ]]; then
-  DRAFTER_REPO="${DRAFTER_REPO:-plotarmordev/Inkling-2-Mini-Temet-DFlash2}"
+  DRAFTER_REPO="${DRAFTER_REPO:-plotarmordev/Temet-Inkling-2-Mini}"
   DRAFTER_REV="${DRAFTER_REV:-main}"
   # Each revision gets its own default folder, so switching revisions never reuses the other one's files.
   case "$DRAFTER_REV" in
-    main) TEMET_DIR="$HOME/models/hf/Inkling-2-Mini-Temet-DFlash2" ;;
-    *) TEMET_DIR="$HOME/models/hf/Inkling-2-Mini-Temet-DFlash2-$DRAFTER_REV" ;;
+    main) TEMET_DIR="$HOME/models/hf/Temet-Inkling-2-Mini" ;;
+    *) TEMET_DIR="$HOME/models/hf/Temet-Inkling-2-Mini-$DRAFTER_REV" ;;
   esac
   DRAFTER_DIR="${DRAFTER_DIR:-$TEMET_DIR}"
   if [[ -z "${DRAFTER_SHA256:-}" ]]; then
     case "$DRAFTER_REV" in
       main) DRAFTER_SHA256="42e2e6eb1cc7ae4fb3a0258b70fa28c91eb11721a645082f4c088fa481623ad7" ;;
       r1) DRAFTER_SHA256="338004a039e3fd5acdc42773bddccc4df45df6110de45f96164b509231853ebd" ;;
-      *) { echo "DRAFTER_SHA256 is model.safetensors's SHA-256 at plotarmordev/Inkling-2-Mini-Temet-DFlash2 revision $DRAFTER_REV; set it" >&2; exit 1; } ;;
+      *) { echo "DRAFTER_SHA256 is model.safetensors's SHA-256 at plotarmordev/Temet-Inkling-2-Mini revision $DRAFTER_REV; set it" >&2; exit 1; } ;;
     esac
   fi
   # the folder's other two files: the config and the 64K hot-vocabulary list the Metal loaders read
