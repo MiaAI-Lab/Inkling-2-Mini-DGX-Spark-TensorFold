@@ -1,0 +1,1121 @@
+From cb2c7a38b7d598b95b6fd8e4bb26a49671d645a6 Mon Sep 17 00:00:00 2001
+From: plotarmordev <plotarmordev@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 10:05:00 +0000
+Subject: [PATCH] inkling2: a second 64K hot vocabulary for the DFlash2 draft
+ head (TF_INKLING2_HOTVOCAB_V1 restores the first)
+
+I replace the 64K hot-vocabulary bitmap that TF_INKLING2_DFLASH2_HOTVOCAB
+uses (patch 0032) with a newer list: the 65,536 most frequent output tokens
+of the training corpus, every active special, EOS and control token kept
+and the mask token left out. It covers 99.93% of the tokens on held-out
+prose, so fewer draft proposals fall outside the hot rows.
+
+The list is compiled into the binary as a bitmap, and a test pins the
+SHA-256 of its sorted ids. TF_INKLING2_HOTVOCAB_V1=1 restores the first
+list, and TF_INKLING2_HOTVOCAB_FILE=<path> loads another one from a JSON
+file of `token_ids`. The draft head only proposes, so a greedy reply does
+not change. A sampled reply follows the target's distribution exactly; under
+block verification its tokens depend on the draft head's proposals, as they
+do for any draft model.
+---
+ zig/src/families/inkling2/host_test.zig     |    1 +
+ zig/src/families/inkling2/mini_dflash.zig   |   33 +-
+ zig/src/families/inkling2/mini_hotvocab.zig | 1012 ++++++++++++++++++-
+ 3 files changed, 1025 insertions(+), 21 deletions(-)
+
+diff --git a/zig/src/families/inkling2/host_test.zig b/zig/src/families/inkling2/host_test.zig
+index 161513efe..99efc5734 100644
+--- a/zig/src/families/inkling2/host_test.zig
++++ b/zig/src/families/inkling2/host_test.zig
+@@ -9,6 +9,7 @@ test {
+     _ = @import("mini_dflash_b16.zig");
+     _ = @import("mini_dflash_nvfp4.zig");
+     _ = @import("mini_dflash_semiar.zig");
++    _ = @import("mini_hotvocab.zig");
+     _ = @import("mini_suffix.zig");
+     _ = @import("plan.zig");
+     _ = @import("prompt.zig");
+diff --git a/zig/src/families/inkling2/mini_dflash.zig b/zig/src/families/inkling2/mini_dflash.zig
+index 0a2ab7f16..a4604c316 100644
+--- a/zig/src/families/inkling2/mini_dflash.zig
++++ b/zig/src/families/inkling2/mini_dflash.zig
+@@ -103,26 +103,23 @@ fn head4On() bool {
+ /// TF_INKLING2_DFLASH2_HOTVOCAB=0: the draft head covers all 200,058 rows. On (the default): only the 64K hot
+ /// vocabulary's rows (mini_hotvocab.zig), a third of the head's bytes and of the top-16 pass; the merge maps the
+ /// local indices back to target ids (ascending, so ties still keep the lower id). Draft proposals only.
++/// Defaults to `hot_vocab_64k_v2` (`words_v2`).
++/// Rollback: `TF_INKLING2_HOTVOCAB_V1=1` restores Patch 0032's v1 bitmap (`words_v1`).
++/// Override: `TF_INKLING2_HOTVOCAB_FILE=<path>` loads 65,536 sorted unique IDs from JSON (`{"token_ids": [...]}` or `[...]`).
+ fn hotvocabOn() bool {
+     return envOn("TF_INKLING2_DFLASH2_HOTVOCAB");
+ }
+-/// The hot vocabulary's ids, ascending.
+-fn hotIds(gpa: std.mem.Allocator, vocab: usize) ![]u32 {
+-    if (vocab != hotvocab.vocab) return error.UnsupportedDFlash2Config;
+-    const ids = try gpa.alloc(u32, hotvocab.count);
+-    errdefer gpa.free(ids);
+-    var n: usize = 0;
+-    for (hotvocab.words, 0..) |w, i| {
+-        var b = w;
+-        while (b != 0) : (b &= b - 1) {
+-            const id = i * 64 + @ctz(b);
+-            if (id >= vocab or n == ids.len) return error.UnsupportedDFlash2Config;
+-            ids[n] = @intCast(id);
+-            n += 1;
+-        }
+-    }
+-    if (n != ids.len) return error.UnsupportedDFlash2Config;
+-    return ids;
++/// The active 64K hot vocabulary's ids, strictly ascending.
++fn hotIds(gpa: std.mem.Allocator, io: std.Io, vocab: usize) ![]u32 {
++    const env_v1: ?[]const u8 = if (std.c.getenv("TF_INKLING2_HOTVOCAB_V1")) |e| std.mem.span(e) else null;
++    const env_file: ?[]const u8 = if (std.c.getenv("TF_INKLING2_HOTVOCAB_FILE")) |e| std.mem.span(e) else null;
++    return hotvocab.resolveIds(gpa, io, vocab, env_v1, env_file) catch |e| {
++        switch (hotvocab.resolveSource(env_v1, env_file)) {
++            .file => |p| std.log.err("Inkling 2 Mini DFlash2: failed to load TF_INKLING2_HOTVOCAB_FILE {s} ({s})", .{ p, @errorName(e) }),
++            else => {},
++        }
++        return e;
++    };
+ }
+ /// TF_INKLING2_DRAFT_KEYED=0: sampled streams get greedy paths (on: the target's keyed noise picks among the candidates).
+ fn keyedOn() bool {
+@@ -602,7 +599,7 @@ pub const Drafter = struct {
+             for (&x.layers) |*l| l.kv = try x.fp8Of(l.kv);
+         }
+         if (hotvocabOn()) {
+-            x.hot_host = try hotIds(gpa, x.vocab);
++            x.hot_host = try hotIds(gpa, io, x.vocab);
+             x.hot_ids = try x.upload(std.mem.sliceAsBytes(x.hot_host));
+         }
+         const sel: ?[]const u32 = if (x.hot_ids != 0) x.hot_host else null;
+diff --git a/zig/src/families/inkling2/mini_hotvocab.zig b/zig/src/families/inkling2/mini_hotvocab.zig
+index 6841b9a92..e7f7f0820 100644
+--- a/zig/src/families/inkling2/mini_hotvocab.zig
++++ b/zig/src/families/inkling2/mini_hotvocab.zig
+@@ -1,9 +1,898 @@
+ //! DFlash2's 64K hot vocabulary: the 65,536 most frequent Inkling 2 Mini output tokens as a bitmap over the
+-//! 200,058-id vocabulary (bit i of word i / 64). From knapcio's Inkling-2-Mini-1x-DGX-Spark (MIT,
+-//! inkling2-mini-hot-r2.json, first 65,536 ids); the idea is FR-Spec's (Zhao et al., 2025).
++//! 200,058-id vocabulary (bit i of word i / 64).
++//!
++//! Default (`words` / `words_v2`): `hot_vocab_64k_v2.json`, the 65,536 most frequent output tokens of the training
++//! corpus (every active special, EOS and control ID kept, the mask ID 200056 excluded; 99.93% of the tokens on
++//! held-out prose).
++//! Rollback (`words_v1`, `TF_INKLING2_HOTVOCAB_V1=1`): Patch 0032's original bitmap from knapcio's
++//! Inkling-2-Mini-1x-DGX-Spark (MIT, inkling2-mini-hot-r2.json, first 65,536 ids; idea from FR-Spec, Zhao et al., 2025).
++//! Runtime override (`TF_INKLING2_HOTVOCAB_FILE=<path>`): loads 65,536 unique IDs from JSON (`{"token_ids": [...]}` or `[...]`).
++const std = @import("std");
++
+ pub const vocab = 200058;
+ pub const count = 65536;
+-pub const words = [3126]u64{
++pub const max_json_bytes: usize = 8 << 20;
++
++pub const Source = union(enum) {
++    v2,
++    v1,
++    file: []const u8,
++};
++
++/// Precedence when `TF_INKLING2_DFLASH2_HOTVOCAB` is enabled:
++///   1. `TF_INKLING2_HOTVOCAB_V1` (non-empty and first char != '0') -> emergency Patch 0032 v1 bitmap rollback
++///      (overrides `TF_INKLING2_HOTVOCAB_FILE` so a single flag always recovers from a bad file path)
++///   2. `TF_INKLING2_HOTVOCAB_FILE` (non-empty path) -> runtime JSON override
++///   3. default -> the `hot_vocab_64k_v2` bitmap (`words_v2`)
++pub fn resolveSource(env_v1: ?[]const u8, env_file: ?[]const u8) Source {
++    if (env_v1) |v| {
++        if (v.len > 0 and v[0] != '0') return .v1;
++    }
++    if (env_file) |p| {
++        if (p.len > 0) return .{ .file = p };
++    }
++    return .v2;
++}
++
++/// Unpack a 200,058-bit hot-vocabulary bitmap into strictly ascending unique target token IDs.
++pub fn unpackBitmap(gpa: std.mem.Allocator, bitmap: []const u64, expected_vocab: usize) ![]u32 {
++    if (expected_vocab != vocab or bitmap.len != words_v2.len) return error.UnsupportedDFlash2Config;
++    const ids = try gpa.alloc(u32, count);
++    errdefer gpa.free(ids);
++    var n: usize = 0;
++    for (bitmap, 0..) |w, i| {
++        var b = w;
++        while (b != 0) : (b &= b - 1) {
++            const id = i * 64 + @ctz(b);
++            if (id >= expected_vocab or n == ids.len) return error.UnsupportedDFlash2Config;
++            ids[n] = @intCast(id);
++            n += 1;
++        }
++    }
++    if (n != ids.len) return error.UnsupportedDFlash2Config;
++    return ids;
++}
++
++/// Parse `expected_count` unique token IDs in `[0, expected_vocab)` from JSON (`{"token_ids": [...]}` or `[...]`),
++/// returning them sorted in strictly ascending order (required by `tf_ink2d_top16_merge` tie-breaking and `fp4Of`).
++pub fn parseJsonIds(gpa: std.mem.Allocator, text: []const u8, expected_vocab: usize, expected_count: usize) ![]u32 {
++    var parsed = std.json.parseFromSlice(std.json.Value, gpa, text, .{}) catch return error.UnsupportedDFlash2Config;
++    defer parsed.deinit();
++    const arr = switch (parsed.value) {
++        .array => |a| a.items,
++        .object => |o| blk: {
++            const v = o.get("token_ids") orelse return error.UnsupportedDFlash2Config;
++            switch (v) {
++                .array => |a| break :blk a.items,
++                else => return error.UnsupportedDFlash2Config,
++            }
++        },
++        else => return error.UnsupportedDFlash2Config,
++    };
++    if (arr.len != expected_count) return error.UnsupportedDFlash2Config;
++    const ids = try gpa.alloc(u32, expected_count);
++    errdefer gpa.free(ids);
++    for (arr, 0..) |item, i| {
++        switch (item) {
++            .integer => |n| {
++                if (n < 0 or n >= @as(i64, @intCast(expected_vocab))) return error.UnsupportedDFlash2Config;
++                ids[i] = @intCast(n);
++            },
++            else => return error.UnsupportedDFlash2Config,
++        }
++    }
++    std.mem.sort(u32, ids, {}, std.sort.asc(u32));
++    for (1..ids.len) |i| {
++        if (ids[i] <= ids[i - 1]) return error.UnsupportedDFlash2Config;
++    }
++    return ids;
++}
++
++/// Load and validate 65,536 sorted unique hot-vocabulary IDs from a JSON file path.
++pub fn loadIdsFromFile(gpa: std.mem.Allocator, io: std.Io, path: []const u8, expected_vocab: usize) ![]u32 {
++    if (expected_vocab != vocab) return error.UnsupportedDFlash2Config;
++    const text = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_json_bytes)) catch return error.DFlash2MissingFile;
++    defer gpa.free(text);
++    return parseJsonIds(gpa, text, expected_vocab, count);
++}
++
++/// Resolve the active 65,536 ascending hot-vocabulary IDs given optional env overrides.
++pub fn resolveIds(gpa: std.mem.Allocator, io: std.Io, expected_vocab: usize, env_v1: ?[]const u8, env_file: ?[]const u8) ![]u32 {
++    return switch (resolveSource(env_v1, env_file)) {
++        .v2 => unpackBitmap(gpa, &words_v2, expected_vocab),
++        .v1 => unpackBitmap(gpa, &words_v1, expected_vocab),
++        .file => |p| loadIdsFromFile(gpa, io, p, expected_vocab),
++    };
++}
++
++/// The `hot_vocab_64k_v2.json` bitmap (default).
++pub const words_v2 = [3126]u64{
++    0xffffffffffffffff, 0x4dffdbe67fffffff, 0x80000800e00001e8, 0x6de3f7ffd0100060,
++    0xfeff73be5fffffff, 0x0fffffffef3fdefd, 0x0000000000c02387, 0x1000001c00000010,
++    0x00000001c0000000, 0x001c000000007800, 0x006000000f000000, 0x86080e000e001e00,
++    0xffddf3fff7bf7c01, 0x8f83ffbfe1ff7ffd, 0xf80fe07f80ffe3df, 0xfe1fffff0fff0fff,
++    0xffff83fffff000ff, 0xffe0007fffc007ff, 0xfffff0000fffffff, 0xfffffff00007ffff,
++    0xfffffc0000003fff, 0xf0000001ffffbfff, 0x000001fffffffdff, 0xfffffffffffffff0,
++    0xfffff00000000fff, 0x7fffffffffffffff, 0xf7ffffffc0000000, 0xffffffffffffffff,
++    0x000000000007ffff, 0xfffffff7fffffff0, 0xffffffffffffffff, 0x0000000001ffffff,
++    0xfffffff8005ff000, 0xffbfffffffffffff, 0xffffffffffffffff, 0x0007f7ffffffffff,
++    0x0000180000000000, 0xfbfffffffffc036f, 0xfffffffffffffbff, 0xffffffffffbdffff,
++    0xfffbfbffffffffff, 0xffffbff7fffefffb, 0x020003ffffffffbf, 0x0010000000000000,
++    0xffffffe000000000, 0xfffffffffef7ffff, 0xffffff7fffffffff, 0xfcfdfffffffef7ff,
++    0xffffffffffffffed, 0xfffffbffffffffff, 0xdfffffeeeffffbff, 0xfbf7ffbffff7ffff,
++    0xffffffffffeffbff, 0x01ffff7ffffbbff7, 0x0000000000000000, 0x00000000000006c0,
++    0xffffffffff7ffec0, 0xffffffffdffffff9, 0xf9fefeffffffffff, 0xfffd3dfffffdffff,
++    0xffffffffbfffffff, 0xfffefffffdfff7ff, 0x7dfe7fffffffffff, 0xfffff3ffffffff3f,
++    0xffffbfffffffffff, 0xffffffffffffffff, 0xfffffeffffefeffd, 0xfffffffffffdffff,
++    0xfdffffffefffffff, 0xfffe7ffbffffffff, 0xffffbfff7fffffef, 0xfffbffffffffffff,
++    0xfbddfffe3ffbffff, 0xffffffffffffefff, 0xffffffffffffffff, 0x7fffffffffffffbf,
++    0xbfffffffbeefffff, 0xffffbfdfdfffffff, 0x0000000007ffffff, 0x0000200000000000,
++    0xffffffffebff65c0, 0x000c440f0fa3dfef, 0xa1284032223cc3a8, 0x39ffffd398147451,
++    0x000af6d2069ffe16, 0x0000000198a5f6df, 0x0000000000000000, 0x3841090001200046,
++    0x0000000802444081, 0x0000000000000000, 0x0000000000000002, 0x0000000000000000,
++    0x8b84191dd5f7e000, 0x00000000b2d7d080, 0x9800000000000000, 0x0000515f7aaa4175,
++    0x0000400000000080, 0x1000015400000020, 0x8000000100000000, 0x0000010004000000,
++    0x1002300600000001, 0x110400a840000000, 0x0000001000000001, 0x3185c2ed41200081,
++    0x0000000000000000, 0x8442400080014006, 0x0000000000080000, 0x0040000000000000,
++    0x0020000004100000, 0x0000000080000000, 0x0000420042201001, 0x0000000000000000,
++    0x0000000000000000, 0x0000021040000000, 0x0000000040000000, 0x0000000000000000,
++    0x0000000010000010, 0x0000000800000002, 0x0000000004000000, 0x1500000004010000,
++    0x0001420000410000, 0x0000000080000000, 0x0000000000000000, 0x2000000000148000,
++    0x0000000000000080, 0x0000000000000000, 0x0000000000000000, 0x4000000000000008,
++    0x0002000000000000, 0x0010000000000000, 0x0104000000000000, 0x0000000000100000,
++    0x0040000000000000, 0x0020000000500000, 0x0013818008100000, 0x0000000000000000,
++    0x100800000c000000, 0x0010000200801000, 0x0000000020080202, 0x0080008420000000,
++    0x0000000001000000, 0x0000000000000010, 0x0000040080000000, 0x0000000040000000,
++    0x0000000000000000, 0x0000000000000000, 0x4000000000000000, 0x0100000008000000,
++    0x0000000000000000, 0x0000000000000000, 0x0000008010000c40, 0x0000000000000000,
++    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0004000040000000,
++    0x0002000000010010, 0x0004000000002000, 0x0100000040200000, 0x0000000000000000,
++    0x010000a000009800, 0x0420000200000000, 0x0040100000084004, 0x0000000400000080,
++    0x0000000000000000, 0x0004080045400000, 0x0000000000002000, 0x0000040000000000,
++    0x0000000000000204, 0x0000000004004000, 0x0000000000000000, 0x2000880000000000,
++    0x0000000000100004, 0x000000000b606014, 0x0000000000000800, 0x0000000000000000,
++    0x0000000000000020, 0x0000100000000040, 0x0000000000000000, 0x0000000000000000,
++    0x0000000000000000, 0x00890c0000000000, 0x0000000485000a24, 0x0001000048c10500,
++    0x0000000000000000, 0x0000000000000000, 0x0000000000200000, 0x0120000000000040,
++    0x0008000000000000, 0x0000000800000000, 0x0400000000000000, 0x0000048000000004,
++    0x0008000100200000, 0x0000000000000000, 0x8000000800210b00, 0x0000004050000000,
++    0x0000800000000002, 0x0008000000000104, 0x0000000000140000, 0x0000001000000000,
++    0x0000000000000100, 0x0044000000000000, 0x0000008000410020, 0x0000000000000000,
++    0x0080008442094000, 0x0042e08050011003, 0x0000000000000000, 0x0000000000200000,
++    0x0000000000000000, 0x0020000000000020, 0x0000000000810000, 0x00a1401020440000,
++    0x9003800800000000, 0x0009000820000000, 0x0000002000000c00, 0x0000000000000008,
++    0x0004000000000000, 0x0002000000000080, 0x0000000000000000, 0x0000008000000100,
++    0x3022000000000000, 0x0000004080000042, 0x00000000000400a4, 0x2001000000000000,
++    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
++    0x0000000088000000, 0x0101000000000000, 0x2eb8600080001000, 0x0400501800204520,
++    0x0000000000004000, 0x0000000000000000, 0x5600000000000000, 0x0000800800400020,
++    0x0002000000004000, 0x0000000000000000, 0x0000000000002000, 0x0000000000000000,
++    0x0022000000000000, 0x2080000000000000, 0x0000001000023000, 0x0000000000000000,
++    0x0000800000081000, 0x0840200010000000, 0x00000000001419c0, 0x0000080000000400,
++    0x0000000000000010, 0x0000000000000000, 0x0000000100000000, 0x2000000000000000,
++    0x0000000000000000, 0x0000400000002000, 0x0000000000000000, 0x0000000010000000,
++    0x0000010004000000, 0x0000000008000000, 0x0000000000000000, 0x8000200000000000,
++    0x0000000000000400, 0x0000000000000000, 0x0000000000000000, 0x840000000002a000,
++    0x0000000801000800, 0x0000000000000000, 0x0000000800000000, 0xc000800013000000,
++    0x0080120200100280, 0x0000000000000000, 0x0000000180020000, 0x0020004880028000,
++    0x0000000000019200, 0x0220000000000000, 0x0000001000000000, 0x0000008000020000,
++    0x8000000000000000, 0x2800000001000000, 0x0000800000000000, 0x0000800000000000,
++    0x0000000000288200, 0x206f020000100081, 0x0000000004004648, 0x0001a00000000000,
++    0x1000000001000000, 0x0000020000400000, 0x0000000000088080, 0x0000000000000000,
++    0x0000000000000000, 0x0000000000000000, 0x0000000000000400, 0x0000402bd0000000,
++    0x0000000000000000, 0x0000000040000000, 0x1800000000000000, 0x0000000001000000,
++    0x0000000000000000, 0x2021240080000400, 0x0100020202305880, 0x0000000000800000,
++    0x0650014892001600, 0x2001021104200800, 0x0800001000000020, 0x0101b62780002000,
++    0x0000040000000e25, 0x0000008000000000, 0x2000000000000000, 0x0000000000000800,
++    0x1002000000000000, 0x0120000000000000, 0x0000000000000000, 0x0200000000004000,
++    0x0008000002000000, 0x0000000000000000, 0x0000000000000000, 0x0000101000000000,
++    0x0000000001000000, 0x0000000000000010, 0x0008000008000080, 0x0000000000200000,
++    0x0000000000000000, 0x0000000000000000, 0x014002a000001000, 0x0800000000400000,
++    0x0000000200000142, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
++    0x1000000000300000, 0x0000014028441002, 0x1c99420400010004, 0x0401010240800610,
++    0x0000000000820000, 0x0000000000000000, 0x0000000000802580, 0x0000000000100000,
++    0x0000001080004000, 0x0000408020001000, 0x0204000000002002, 0x0001000000400000,
++    0x0000000000000000, 0x0000000000000000, 0x0002000000000000, 0x0000200000000000,
++    0x0000010220804102, 0x0000000000000000, 0x0000000008000000, 0x0000000000000000,
++    0x0000000000000080, 0x8020004000004001, 0x0000000000000004, 0x0000000000000003,
++    0x0002000000000000, 0x0000010000100000, 0x0000000000400000, 0x0000000000000100,
++    0x0018000020001801, 0x0000000000000400, 0x0000000000000005, 0xa300000000000000,
++    0x0832000c9b8d0606, 0x4010600200000a09, 0x0218000000100212, 0x0200882000500025,
++    0x04000000f9000000, 0x0000000000000000, 0x0800800000000800, 0x8001000040000000,
++    0x2000010000200000, 0x0001000809000004, 0x0000000000000000, 0x0002004080000000,
++    0x0004800000000002, 0x1000000c00201000, 0x1000000080000000, 0x4000020000002020,
++    0x0000000000800000, 0x0000000000000000, 0x2000000088100000, 0x0000000000800002,
++    0x0080000000000000, 0x0080010000000022, 0x0000000000000000, 0x0000000000000000,
++    0x0520004011381000, 0x0000080000020000, 0x000024000280000d, 0x0000000000000000,
++    0x2000000081000080, 0x2000000000000004, 0x2000000000000000, 0x0000000000000000,
++    0xfe00000000000000, 0x01000002f478ee01, 0x0000000000000000, 0x0000000000000000,
++    0x4000000000000000, 0x00000000a0001900, 0x0000000200000000, 0x0000000000000000,
++    0x0201000008000000, 0x9000000100080080, 0x00a0009000206481, 0x4200000100000000,
++    0x0200040000040002, 0x0000041000000004, 0x40004800301a0800, 0x0000000000000822,
++    0x0000006220401000, 0x0511000224000000, 0x0000081881a00000, 0x2002000102100000,
++    0x0000000002400000, 0x0000c00011144000, 0x020000013004c000, 0x0000040420000074,
++    0x0040000000000820, 0x10000280305471a3, 0x0000000000001420, 0x0000000005000200,
++    0x0000000000000000, 0x0600010019800000, 0x0682000100040800, 0x0000040080100001,
++    0x000000000002c240, 0x0441400000000400, 0x0900000000000000, 0x0002801000000000,
++    0x220020000004c002, 0x0000000000004008, 0x4000008000000800, 0x1a20800000000400,
++    0x0000000008000001, 0x0000000000000000, 0x0801030000903141, 0x180c000000000006,
++    0x0000000014040000, 0x0000010000010400, 0x0000100000101000, 0x0000000000000000,
++    0x0000000000000000, 0x0000008200041000, 0x0000000000000000, 0x0000000000000000,
++    0x0000000000000000, 0x0002010008000000, 0x0000000010000000, 0x0000000000000000,
++    0x0200000000000000, 0x0000000001000000, 0x0000000000000100, 0x0000000000000000,
++    0x0002000000000000, 0x0000000000000250, 0x0000000000000000, 0x0080000000000000,
++    0x0000800000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
++    0x0008000000000000, 0x0000000000000000, 0x0000000000000000, 0x0010000000000000,
++    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
++    0x0000000000000000, 0x8000000000000000, 0x0000000000000004, 0x0000000000000000,
++    0x0000000000000000, 0x0100000000000000, 0x0000000000000000, 0x0000000000000000,
++    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0xe000000000000000,
++    0xffff5ffbdfffffff, 0xffbdffffffffffff, 0xffff3fefffff7ffb, 0xdffeffffffffffff,
++    0xfbffffffdfffffff, 0xfffffffffffeffff, 0xd7dfffff5ff7fdff, 0xffff5dffeff9ebff,
++    0xfffffffffebffbfb, 0xfdfffff6dffff7d7, 0xfffffffd7fffbeff, 0xfffdffefefdebfff,
++    0x57ffffffefffefbf, 0xff7fffff7f735fff, 0x7efff7ffffdfff7f, 0xfbef7ffffbbfbefe,
++    0xffffe7ff7fffe7ef, 0xffffffeffffff5ff, 0xfeffff7efbfdffff, 0xfff7ffffff7ff7bf,
++    0xfffedd7ffefffffd, 0xdfff6fed7ffffdbf, 0xff7fefffffdfbfbf, 0xffffff7ddfffefff,
++    0xfffedfffffffffe3, 0xfff9f5ffeeffdeff, 0xfffffffffffffffe, 0x9fffebffffbdfffe,
++    0xdffff37ffffffff3, 0xff7ffffdedfdffdf, 0xfffffbdfff7fffd7, 0xfd77fffff3feee7f,
++    0xbbdfffffffffffff, 0xeff7ff9f7fffffff, 0xdfffdffff7fbeffd, 0x6fbcfaebff7fffcf,
++    0xfffffffffffffffb, 0xfd7ebfeeeffffff9, 0xfffffcfffddfffff, 0xd77efdffffffffff,
++    0xffffffdffffffdf4, 0xffdfffffe4feffbe, 0xfefff6feffffffd7, 0xffebfbffffffc7ff,
++    0xfefcdefdcffffff7, 0xefdbf7fbfecfffff, 0xffdfefffffffffdf, 0xedfeffffbffeef6d,
++    0xdfeffffefdf7fbff, 0xfffb7fcff7ffef7a, 0xf9ffcffbffdfff7f, 0xe7ffffffddffffeb,
++    0xf7ffbe7ffff7ffad, 0xbb7bff7dfffff57b, 0x9defedfdefff7ddb, 0xffeffe7bffffb7fd,
++    0xafff7ef7ddffffff, 0xff7fffffebfeffff, 0xffffffffffefffcf, 0xeff6fdf7fff3fbcf,
++    0xfdb7bbbfddfbfeff, 0xfbff7f7efded5fff, 0xfffefdf7f7bfdb7f, 0xffbfefefbbdffaff,
++    0xf7ff5f3efffdfaf7, 0x77df575f7f6fffee, 0xdbb7ff7e7bdfdfce, 0x7ffefdff3fffeff4,
++    0xfff7bd9f7dffdff7, 0xf7fefff3f7dff6df, 0xeffffffffbd76fff, 0xffbd7e6fffff7fef,
++    0xfffffff5ff777faf, 0xfbfeffffdffffdf7, 0x6fffdfff7a91daff, 0x6bffffbffffefef6,
++    0xfffffbffbf7df6dd, 0xfeb9fdfb7fbfa7f6, 0xffffffdbffef7f7f, 0xfffffdbfffff6fef,
++    0xfcfddffff7ffff7f, 0xbfffffefbffff9ff, 0xfffd7fffffffeeff, 0x7ffb9ffd7feeff7f,
++    0xdb7d7f7dffff7bbe, 0xba3ffbeecff7fe56, 0xebbfff6f9f9f7f7d, 0xffdffd5ff23fffdb,
++    0xffffffb9ddfeffff, 0x7b6ff5fffff1d6fd, 0xedfffbbbe7dfeebe, 0xfffbb7fffffebff7,
++    0xebdffcfffff173ef, 0xeffff75ffe76ff89, 0xfffb2ffffbbff7f3, 0xbfffef5fecffed7f,
++    0xffefbf7fffedeeff, 0xd5fbfdffef7b7fff, 0xfffffbfb75ffefbf, 0xf6bfff7df7efff3f,
++    0x75ff77feffe5cd3f, 0xffbf97f6f7feffa4, 0xffffff5fffdffb2b, 0xbff5ffe26ff3e5ff,
++    0xfeebf7efbf6aa7bd, 0xffbffdfbf79f7fda, 0x977fff7797fffeff, 0xbffbee7b913c9fdf,
++    0xf7bfe4fffbf9efbf, 0x9fffffffbbffffb3, 0x78edff7bf7fbffbd, 0x7ffbfedefbfffffd,
++    0xccefbffffffffbdd, 0xfe7ef57bfffefe2f, 0xbef7eefdfffbf546, 0x7fdfff5fffdc8bf8,
++    0xf9bfffffd57fbfff, 0xdfbf5e57ff7b7fff, 0xffeffffffffb3efb, 0xefbfffff87ffea3f,
++    0x6ffbfffb7dbfedfb, 0xbddffa6efdf2fffe, 0xffafffffffffdfff, 0xefeff9ffd73ffbfd,
++    0x7dbfffdfeffeffbf, 0x7f3bffedf9dff63f, 0xfdf5dfafffff5fbf, 0xddfffbfabf3eff3f,
++    0xdfffabffd7f7fcff, 0xfaffdfbffef7f7bf, 0xfdfd7f7f9fdfefff, 0xfffbfedffe7dffef,
++    0xbede7fff7fffbbff, 0x7bdd7fffffeffe9e, 0xfff7a7affbedffff, 0xfffbfd6e7f7bfd57,
++    0x7f7efbfef8ff7cfb, 0xbeff7efbffbc5fff, 0x7bffe7ff7bffabad, 0xefbff6efdbbf6ffc,
++    0xfe85a9bbfdeffbff, 0xf56ebff3fbeffff7, 0x7fbdffff7feffb3f, 0xbffbfdfeb7fd7fbc,
++    0xf77ffdfefffff7df, 0xfe7bfa7fff7f7bff, 0x7bfbdfddfffedffc, 0xbffffffd64fedfbf,
++    0xbcfcefffffbedfff, 0xfffbefd7bdffbd5f, 0xff9fdf5bfddfdfff, 0xb3fff79dffffffbf,
++    0xff7defd7efffcfff, 0xbef76ff763cff795, 0xfde6effdfd8fc4fd, 0xdfbdcafff9ffbfff,
++    0xbeafe7ff7fffadfe, 0xff5dcf73df3fbff7, 0xc7f69fb7f7fd7fff, 0xbfb4f7effffffbdd,
++    0xfbfd5d7fff7fff7f, 0xefff8ebfbeedfdf9, 0xfbcffdfdfb4f7f77, 0xfddf7f7de5ff9fdf,
++    0xffbb7d7bdf71cfff, 0xffadffeaa6fedfdf, 0x5f67bfffdfebcf7f, 0xaf57f77b7ffdffff,
++    0xfefbdf87ff7dffff, 0x7ffedefbffeffedd, 0xfeff7d45fe7ffdbf, 0xffafffbfcfffdeff,
++    0x77f7fbfd3dffccff, 0xfe9f7ffbefd6ffff, 0xfcf7efdd777f777e, 0xff7ffcfefd7ffff3,
++    0xbff7cff3ff3ffff3, 0xdbcfbfdfbb1dff77, 0xfeff3cff7ffffdfd, 0xfeeefbfffdcfffff,
++    0xf7d5fdfed92fb1af, 0x3f3f6ddefbf7fffb, 0xf5debbef5dffffaf, 0xbefbbcfebb783f33,
++    0xebdabf643ba3bbe7, 0xfcfbef5ffde7febf, 0xf9db7ceffffecfff, 0xfeeefb9dff9ebe2d,
++    0xab76fbf5cf9f7fdf, 0x776afcf77fdfffff, 0xcfbfef5bf9fb9f3f, 0xbfbdffffffffdafe,
++    0xff8c5ffefffacfe7, 0xfe5bec1fbeefbfde, 0x7efe3dfbbffbd6f7, 0xf5bcffdff7afdfee,
++    0xfa5e93ff9ba75ffb, 0xfff9bf7f7efebfb6, 0xffce2dff66ebe6f7, 0xf6fffeeff7fdffbc,
++    0x7a97fff1adb7d7f7, 0xcdfd6dbfbf1bf8bf, 0xf37ffffa3e6ff27f, 0x97fbbdff95bfbffc,
++    0x7efefddfbfef3dff, 0xddbffcd9ffff776f, 0xfcfcef77fa7ffde3, 0xffefce6effd3fff7,
++    0xd77f78f6feffeea3, 0xfdfff7fffe77fff9, 0xa61ffff3fcffbf8b, 0xa7ffdfffffe7d7f7,
++    0xfcfe7fefbbf7ffce, 0xb93fff77f5f777fe, 0xefadf7f96ffff77f, 0xf7fdd6bb7d7fefdb,
++    0xdefbb7bfffdd77f7, 0xbbeeffef0f7ef77f, 0xfd629dfffebffffb, 0xfff6ffe7ebeeffb7,
++    0x2ded7dbff7fbff7f, 0x5ef97bfe8cf7fbe6, 0x9b5afbf7feaffefb, 0x6b3de3774f79fce5,
++    0xfddf7fdffb5dbbfd, 0xe9dffdbbfeff7ffb, 0xaf6ebffbfee7efff, 0xb5aaff3547f7f5dc,
++    0xfbdbccffdeb177ff, 0x7f77f565fdf7fffb, 0xf7fdeddfffbfd7cf, 0x7ffbafffcefd7bff,
++    0xedfffedff3fefdff, 0xaddbddfaf5f79f5b, 0xeeeffefeafbbefdf, 0xebcffd7f57b7f9fb,
++    0xba7ff7f95fffd7f0, 0xffbeff76b7f5ebff, 0x7dfefd45cf77bf5f, 0xda7bfdbbff3fab1c,
++    0xfdb8f77ffdfddff3, 0xefffebbcdeafffee, 0x96ef997fb6f9f6df, 0xbf7cfba1b66dffa3,
++    0x89bfdbfa9ffb7fff, 0xffffefea9bf737d9, 0x47d73ff77ddffbdf, 0xfef67db5fcfff4ef,
++    0x7b17df47ebdb77bd, 0xdfbffffdbf1bffbb, 0x5f4efef8f5b9adff, 0x31f43ffeb8ebfb2f,
++    0xefdb4fff76bef5fe, 0x436f7f71ebcffbbf, 0xef3efff5efe4f57a, 0xfff7e7f4df7fbd6f,
++    0x577bef4ce5f7b9ff, 0xfbfeeeebcfffbdad, 0x9fafffffff55e5ff, 0x3de6f5b57bfbd3fe,
++    0xf76fffcdbb75434f, 0xcff4ecfc57ffe4df, 0xebeefff1eb7f4dbd, 0xb7ee7f77f5d74376,
++    0xff4dfedbf8effffc, 0xfea7e7e9decdcbbb, 0x4dff7fbbefb7cf7e, 0xff5cffe5ffbcaf6d,
++    0xf773f7fffdbfddff, 0xffef67bdef65f363, 0xb8dabb7ffdf6a7e4, 0xfdff7deadeafbfbe,
++    0x7b9a5c756568fcf6, 0xbffff6ff4eeef72e, 0xffbcf797dfdedfdf, 0xbd7dfff83d7fbff9,
++    0xb61f7cbbf61bf8dc, 0xdbbbf3f7ffff697e, 0xe25d7ddfb617fdf7, 0x7efd5fe6fbfdfffd,
++    0x633ffea77f3cf2fb, 0xdaffffbeffebf69d, 0xffbfaf3bb7b63e3f, 0x2fcdefdfffd376ff,
++    0xf7faa5ff42f3f599, 0x7dfde7f1ffcd74a3, 0xbbf3a6b7fdfffe5f, 0x1aefdd5f7aae5fff,
++    0xefbda9bf43f7adaa, 0xfe33a6feffe733e9, 0xfedede3fff3bfd7f, 0x8efb5179d76fbffb,
++    0x5eefb7f5e2a5f1e5, 0x8fefaf5ea07f9f9f, 0x2df3acce7ed7eea7, 0xe5a2f76be173f7ff,
++    0xf7efaf7effdf35ee, 0xb6744f5dfeab4f95, 0x68faefe9f99bedfe, 0x78adb8feb7cdede5,
++    0x6ce79dff75df9dfb, 0x7beff6ef67d1d732, 0x71fef73ac9dfe563, 0xaafff4fff8fc3df5,
++    0x9f5ff3bf36e5b73f, 0x1f7d7f1dfcfc6f7c, 0xb8d13ed7ad9fff5e, 0xffbd7fdfeeafef7e,
++    0xdffbf9ff8fb7b7fe, 0xece6affaf47f7f9e, 0xaf2df5fbbfcffcfb, 0xbbe5bd59fdbae7d7,
++    0xfaffd9fef97ac5d4, 0x9e3bfe9f5febefcc, 0x7cf9e7fabf8849be, 0x94dfcf5fdf6feff7,
++    0x76afb3fdff74d3b7, 0xdd7e4c7ec77f63d6, 0x5ef927e5fdfe73d3, 0xb1fbf5fd1b71acde,
++    0xffb7e3a8ffc70f7a, 0x3edf65fec56fd7ad, 0xdeea92993e3de297, 0x65d3773adbde7de4,
++    0x376c277fd4feffb6, 0xe1edfebd72db75fb, 0xbcff7b7feb7bb567, 0xde6c978b871ffbf1,
++    0xaf95fbdc783d3f5f, 0xf79b713d33dbfeff, 0x1d75537fde4b36fc, 0xf6c5bfdae7cf57f8,
++    0x35fcfd57f5dbbe77, 0x7aeeffffab9b3777, 0x793f539ff7fedf1e, 0xdfef1fffed8ddb7b,
++    0xdd63fe6ee7f0cdbf, 0x7df8ff5db7e5fbbd, 0xfb2f7bddc7bf17ed, 0xefdbf3e938b3d786,
++    0xfc7bffe7dd3e3df5, 0xb7f54f764f78f998, 0x7b17f0ff7f766ffc, 0x57ffef7b6ffff875,
++    0xf877ad8a3bfba97b, 0xb6f2d3bdfc3cffbd, 0x88f2f8bf6bdafffe, 0xd6e67bd957efdddf,
++    0x7db2e79dce13dede, 0x3f7176dbef7dffd5, 0xb9f7c47e765fe766, 0x9f7fef64cacf2e8f,
++    0x5172dfeefedded7f, 0xd3253f77cf64cb7f, 0xbeeddf81efde3b77, 0xe9995ff5fe8f9cde,
++    0x65f6bfbd339ff677, 0xfee5e29ee92de9c4, 0x74b355e45fefff40, 0xae55fbfcddcf7feb,
++    0x6cabb124d7ffdeaa, 0xfcff76de767cfff8, 0x4cffb59f78a7e3b2, 0xe36fb1612f3bdcf3,
++    0xfcd7fbfdaf3f9f7f, 0xfef9bd757fdfd9fe, 0x7fc9736b3efab273, 0x65fbf5579fff5f5e,
++    0x782ab97bb7f79bf7, 0xf3fff79b2a1ce6b5, 0xfd214fce7cdeaee6, 0xb95b7bd9d2977474,
++    0xfff7e7a3dbb35dbf, 0xbfdf6fee7b1a2f77, 0xef3d73d7cd3d5fae, 0xed7ea3bfad0dffff,
++    0x4edbeb4ebe5bffaf, 0xb748cdec35dfeed8, 0xecf875dd7dffddb3, 0xe6b5dafdbefb787d,
++    0xf2bf71f5fecdfeff, 0x9afeffbfd7f25efb, 0xf7b7aadce5d57ea7, 0xee98f2edd25ffdeb,
++    0xb660f7b874df17fc, 0xd18e649320d392ab, 0x27ffe8cdbfeaaddb, 0x879f73dcff9b4737,
++    0x9f6d5f8c7fbfefe9, 0xfdecf2ed936deb7a, 0x16cdcf7ff73b6dfd, 0xb7d7dbd7fb7c1bde,
++    0xd72fb7b5cfbdf5ac, 0xf96eddf6243dffaf, 0x15e84fcfbde5fffd, 0xff757cfbcd2b8ebc,
++    0xeff35e314daf918c, 0xab47193e45d7fbe9, 0xfe9dde92eef166b9, 0xefe76bc54fd8fbad,
++    0x4f37af8ed67fd5b5, 0xd7e56f9f3ef2c35e, 0x9e7fa755ced56f63, 0x8f7db4a9cfff89ea,
++    0x71bbeafd16acb457, 0xeef47ec9e3fef956, 0xe7ff87efadf6cbfb, 0x939ebbc8ed1e976d,
++    0x9bb4531f7b5db94f, 0xf6a635fd7d7e6f5f, 0xf777b8aa2ed6eb37, 0xfcedef33ce4711df,
++    0x998fc112dbd6ae7a, 0xfb7b967dfbd3fe29, 0xe9a9ff37ade54556, 0x76af7fbfbff77f9a,
++    0xf5f2be9a5ca3f28b, 0xf91dbf5f12f556f7, 0xfaffffc2ff79c3f7, 0xbe5d55cfdf1c8df1,
++    0xbfa037bf9cefb2f7, 0x19fefff2dedec7ff, 0xbbede3ef3f3dcb28, 0xfbab930b7a6dd8c6,
++    0x68df9747fdbcf0ec, 0xf79643f4c1a7c2b2, 0xffe3eb65ff6d8df7, 0xfd51efa269bf8a4f,
++    0xf9375f2448f191ff, 0x92608bfe94f4d1bc, 0xdbcfd59efe9695ef, 0xb327ffd4ff7ccf3b,
++    0xad1df776ff8a8ffa, 0xdf157f81277d38ef, 0xac678d951af1b04f, 0xbbd6ee7f8e9f64ff,
++    0x739feab47fd1c5af, 0xda57c7f8cfdd5a81, 0xca27df6d7be9c9fd, 0xff53fa7eeddf6ea6,
++    0xc56b7917cebbf0b9, 0x93eeaa297a6d51f9, 0x5d9f4ec58f2fd81f, 0xfbbcd75df3efec0c,
++    0xfacfb7d5384fcc31, 0x5c5bbadcf56e5abd, 0xa43f12eee0c11c56, 0xaed21b94bce4cff2,
++    0xdb93a75e9c17bbff, 0xd853a2644b13b4be, 0x62babbfdb37edeb3, 0x7d7f7d7fded55bb7,
++    0x238ee92cb8e3f2cf, 0xdfa6973f1b57f071, 0xf3bff019f777891b, 0xfd8fdfef9c2ffd59,
++    0x4ef4e3d4d568baff, 0xbea6adc3fba2ebdd, 0xcb336fcfad5eb2f9, 0x7efffe79b88e07e1,
++    0xfaeaf3ae5d70e87f, 0x39bf7f50389a1b3b, 0x3fe31c9497ebbfbf, 0x7e9ed9f9debdfd2b,
++    0x437fefd96eacfc5c, 0x50a03e6a935bdfaf, 0xfcefc79663df75a6, 0x692e0d6bdb96dd92,
++    0xb0dbe3df4e23fc73, 0xd3eaccf738f51cb3, 0xb7d8ce32f3e8dfb8, 0xaefde9a49bfd775e,
++    0xddea774617adba13, 0xbf97b3f55bf6b7e8, 0xc2e4fd06b4f3febe, 0xa7f7f4bb47ea2f9b,
++    0xfad66f7fb25fae76, 0x17ef9808db91b1d5, 0xf6ae7c06fcfc4375, 0x7de799377ddc7b6c,
++    0x36ffac683627d8ba, 0xe65bc01baa7307ac, 0xaf2a4e47dcdf5d5d, 0xea3468e410baf275,
++    0xd7ff7f8bf46749c4, 0xbeb9f8bdcf0c7bef, 0x4058f9ff28f46e96, 0x77f6742b74a9ff7a,
++    0x92ff99318f3f9561, 0xcd286ef3e9fe6d5d, 0x77bfe9f8e5834917, 0x0f79e2c482f175f0,
++    0x895573b3d9edd7fa, 0x6529e20dcacb6c7d, 0x79fb01efce5683b4, 0x2eff767fe4e7aa4b,
++    0x1a83efb941143562, 0xe67ee2fdb1fe79d0, 0x8a67d9ec7e4ecd38, 0x1c3bcd9ffeefdeef,
++    0xefd3ff9a4df1e0b1, 0xaec1af4a8abf76ae, 0xe9915faf8aeb435d, 0xd2a3cbe131fb560f,
++    0x6e3b73f93d61d2f5, 0xbc132b4fd9fffd63, 0x6c0d4baab7a1e073, 0xe72fe581f7d5ec0f,
++    0x97082fb56e334683, 0x0cf7fc2d8a9d9d10, 0x387a5e6d179f1c9b, 0xd3ffef4e02b5b266,
++    0x75d9bfb4ec2f4486, 0xbd13992ee5d5a4f8, 0xeeffc63035d7c7ec, 0x53dfca97ebf9517b,
++    0xbcece3eccd3bcb2c, 0x208bedc7b67764cc, 0xbefee0119a9bfdfc, 0x82568cfcd964c370,
++    0x1b4d22accde31aed, 0x8cf6be49ac02dfe7, 0x25c2b61a52f922df, 0x28bb0f464da56bdd,
++    0x3bb0ced2565d373f, 0xa77dda98bdfbcdc7, 0x79ab15b4b1437dcc, 0x172ce5fe7e9fb82d,
++    0x396de893f8b70709, 0x14eae7a4af05f6b3, 0x87dee61cf8a86966, 0x54dcfa0c3ffdddcf,
++    0xef18467ad1456c87, 0x7a2f568ad17c1cdf, 0xbe6ff01a67564447, 0xffad0b7ad76cd79f,
++    0x3f7fdbf7fe7fffff, 0x8efdaf8faeffdfff, 0x8ecfcdf855ffbd3b, 0x7cf397c5566efbf7,
++    0xf3bd14aacddbdeef, 0x4cf3f5d972ede3eb, 0xcabb27df897efcda, 0x9de2ca5865d96427,
++    0xa3d0bf00104353fe, 0xfda6293c854fe6f3, 0x65a0c1e4d7af0bfb, 0x6b7585d0ddd94f72,
++    0x63155b5a1f9c8e75, 0xd9ea65fefcc7d610, 0x17e638d2207d3ba0, 0x528d926daf328237,
++    0x24d6a9efb457cbfc, 0xc976c9d15b787506, 0xa8179c1f5a0f3516, 0xcbe8851c7860ff59,
++    0x4ae0cf38001d00ba, 0xa81604f1aa5c417b, 0x01c887163bb16306, 0x412defe6c0e2e0a5,
++    0x6233c7a119008be5, 0x8da8a006a060bb17, 0xa4043473ed0a71af, 0x2c2c450a69578477,
++    0xa9a92284e8f206dc, 0xa10881902e068883, 0x5cf90c20846261e5, 0x5c0014139a525804,
++    0x9e1002bb1c359202, 0xa6e68537a81fe008, 0xd928303c18916c53, 0x64b09dad225115b4,
++    0xd489f45687310418, 0xa5a01a0018c28143, 0x240189a8c916a802, 0x326049831c608404,
++    0x072718052087590e, 0x400a080ca96948d3, 0x27b000083c6a8608, 0x05e2319021514a00,
++    0x2816364c29100026, 0x85e021acd30004c5, 0x1f5f48a9858403c6, 0x1017c260c4770542,
++    0x25c30c430160aac1, 0x2383628120008605, 0x4042358608082723, 0x643aa0008140402b,
++    0x2c04809890805a48, 0x1d03d28021183c10, 0xa03318b0099020e0, 0x8509068830508461,
++    0x42b4096019089206, 0x848c6a4401151055, 0x42c00122c0400063, 0x2112200010002171,
++    0x4410c88440cc0900, 0x0029120801001e22, 0x0b5c05c461800448, 0x940b10a600240803,
++    0x000a045d508a0081, 0x0910c00c00264900, 0x8801008280410a14, 0x28d0400002524903,
++    0x1000a0290c08d826, 0x8894031091820810, 0x4002102080459502, 0x40100c0061141204,
++    0x030000038110e000, 0x490c000440287080, 0x00520400a0608421, 0x00aea91048a00000,
++    0x4460801005700001, 0x88020143b2201804, 0x0140e0961725800a, 0x840400c8004d8981,
++    0x8d018006600640a2, 0x0518885a80404080, 0x2200500008640300, 0x4082020b0c000809,
++    0x0018901402803a80, 0x10c1442504010620, 0x82182232a225008d, 0xe87452c905409004,
++    0x88022a3603400108, 0x4006010d48210400, 0x0110184d43418426, 0x89206210c0240e02,
++    0x2e60028a308403cd, 0xbaa870050805d041, 0x011080710b190100, 0x902b002006232090,
++    0x0000400522a90191, 0xce0100b088010800, 0x688a8814a200a090, 0x9200008411050039,
++    0xc1801c5401a41900, 0x0040100943012095, 0x4024200d000fb0a0, 0x008201d840000928,
++    0x8010206890021128, 0x411814011250140a, 0x5133520404424919, 0x964900128e208000,
++    0x060408031304d142, 0x8801a58022820101, 0x2012800911280ab6, 0x2100238000318e08,
++    0x02801a040c100a0d, 0x10000408008a8068, 0x0140a1c2c1448b02, 0x0001140140286002,
++    0x2391642e18889230, 0x2c490103b3022050, 0x000088088114b002, 0x29c1a40228301100,
++    0x68c0c3841284560a, 0x40c08c8424000082, 0x1888130188d10000, 0x0460c04048102080,
++    0x0006184008202004, 0x80000002005128cb, 0x80a103040086007f, 0x0308908b20a939b0,
++    0xe20004000380a065, 0x9100041202400001, 0x0120112000410004, 0x263c041511101008,
++    0x0404000810884a12, 0x8a5049003008c000, 0x000144b055806220, 0x902b900100e80020,
++    0x40090ac070402004, 0x60060118d2064012, 0x808000e8c1af8802, 0x40a01923904208c2,
++    0x80003d8303006104, 0x0002180100112806, 0x04442518a0002017, 0x0804180598808804,
++    0x802204c4a26a0823, 0x03c4488008048160, 0x14d49204a2069324, 0x4020ac78a8b40309,
++    0x40000282005908b4, 0x0820440020640200, 0x0690802521401081, 0x007641092180418c,
++    0x441d507000d50230, 0x07059b60c2010060, 0x4000400831000018, 0x58080462411e0002,
++    0x08804c111410cb1c, 0xc80d0150a1400110, 0x0516620005324310, 0x1084c810200ac011,
++    0x5015a48001081490, 0x8d88840820182104, 0x040000000862a474, 0x9d208000c39a40c0,
++    0x1010224160222ab5, 0x881080800020096c, 0x60b002a302000484, 0x0082402e010e4108,
++    0x31663e0218980000, 0x0500204280094000, 0x4000482010d40012, 0x7100c41018f03680,
++    0x414300081802801b, 0x004120850100b003, 0x1011010a31980804, 0x8034640006002c5c,
++    0x21408128100dec00, 0x2085c00080100110, 0x0a5420718920092e, 0x4502000541b403c0,
++    0x805d00a80440c20a, 0x008c100411149840, 0x00404004320800d0, 0x040010001404d201,
++    0x1481001420488459, 0x4006008114610180, 0x104009200c004000, 0x0a0840841a812402,
++    0x088b042008010000, 0x80201000a40904e6, 0x08800050da410008, 0x0b22110032081c04,
++    0xc02081083008c320, 0x14100222a4070232, 0x812440a28100588a, 0xc41a0a8000202208,
++    0x40802069400401a0, 0x200e800041a50305, 0x00a0098001eea8a0, 0x0555210a018324e2,
++    0x845228c040680011, 0x208c071002018018, 0xc025080004708400, 0x1180027201001080,
++    0x7024402402804021, 0x1800040885420804, 0x02622a108a110080, 0x41810000186e2250,
++    0x0123140001880082, 0x20440242a1010044, 0xa602000ea2400200, 0x2501008220400200,
++    0x10890728b7008142, 0xa140c000000408c0, 0x10450040019042c0, 0x0a41040212162250,
++    0x8002901c5e5e0800, 0xc40000d000420a22, 0x2208040a412310c0, 0x260100020db04000,
++    0xa708818405282600, 0x81029a0068569100, 0x8213688000102780, 0x049d481080001018,
++    0x0000401c003c08b0, 0x040980020a800820, 0x0801480434e09820, 0x31088114c740e609,
++    0x099046021010008a, 0xc00427220603a702, 0x32482102011c0000, 0x8603861051016710,
++    0x0948880a34120980, 0x1020906009304282, 0x6a512c03481c322c, 0x4c304080097a02b0,
++    0x261200083010000c, 0x2402400284102166, 0x5a0b880000a04048, 0x169800000604200a,
++    0x0101060000314290, 0x1c001c1322040490, 0x0a0000000198001c, 0x084001000021c000,
++    0x4c1300000a000c45, 0x000053008c601241, 0x84504443a0040109, 0x0306000c10004104,
++    0x4031120808000011, 0x040000026070c001, 0x2c01230181008200, 0x4086400830c0e400,
++    0x5010800404050082, 0x018011408248ad09, 0x0011087048910090, 0x2000100048840800,
++    0x40890100a0020104, 0x08c000880a280184, 0x00010a2220050484, 0x024500c008320280,
++    0x0100232943020014, 0x8c8024300380d001, 0x3405000606010038, 0x0401004106201041,
++    0x0b0004a060002399, 0x700481c208389910, 0x088408211a904802, 0x0210a6200d800001,
++    0x8074040800002005, 0x1162404148501008, 0x008000040889020a, 0x01a4060a1a162000,
++    0x88a0400a00801b82, 0x02002840c0c66481, 0x00c8018889802214, 0x061ca00b10d4204b,
++    0x2c20000000841180, 0x0010000040000002, 0x0082382200040000, 0x0051130a02a0b02e,
++    0x0a200102c0908020, 0x1108000341801808, 0x40004000d04000cb, 0x400294140b900814,
++    0x6042080003222008, 0x0084000061000000, 0x0100180008102142, 0x0010200900300002,
++    0x018409a000504012, 0x0a00004934500b04, 0x0308400060800584, 0x8040001096c04380,
++    0x445c007048422030, 0x841c8489800cc424, 0x9805005516418000, 0x100c021140060001,
++    0x034d82804000080a, 0x8440100d4230049b, 0x1020582804001e01, 0x084011d221c20140,
++    0x0032000401c06061, 0x28c2440080820d00, 0x08800060438b0145, 0x048a003218044101,
++    0x20000000c2000039, 0x4028010110d00455, 0x00000404880280a0, 0x1101021009420000,
++    0x0400104822048280, 0x2201801300e01011, 0x0002562020008221, 0x5004000042628005,
++    0x2002080040042801, 0x00a0340020f10044, 0x0540104008461232, 0x0089040000c22080,
++    0x1260000040020280, 0x018544a806022041, 0x0108218400223880, 0x102003002281201a,
++    0x1804400000000440, 0x0812020902448928, 0x0d00080802488009, 0x4001050809000104,
++    0x1010000008008024, 0xcc2060e000241000, 0xc414703080221002, 0x1200240042081100,
++    0x00c0210500000054, 0x0508085002081181, 0x4087400b00088047, 0x001000000014ba01,
++    0x0004000818420404, 0x8880144c18880101, 0x4800182010008010, 0x8220206031210800,
++    0x14c0008000003105, 0x8081808220100600, 0x0054010088884101, 0x802002021e1a840a,
++    0x0c14981004424068, 0x56080451a1082000, 0x0058403404010183, 0x00040320812c0000,
++    0xd890098420210004, 0x0081084030180020, 0x4009100800814414, 0x1240042000010400,
++    0x0048080400004002, 0xa0403a21c8026181, 0x2062880002012044, 0x4803008421088021,
++    0x001c61c020010081, 0x4044008040204087, 0x1010128c24800800, 0x1c10004200000240,
++    0x89402085040821dc, 0x42028800c00c387a, 0x0c10a00100000020, 0x030c040088210421,
++    0x080280400001a010, 0x0002c88000404602, 0x04028000e0104100, 0x0160105820008008,
++    0x004121002d000428, 0x0804080960188800, 0x4008005030021000, 0x8d2201880087001a,
++    0x0440200000425010, 0x2010602520031000, 0x2a42180002012013, 0x26483840a0001088,
++    0x8880164204050011, 0x0480410398820400, 0x2200001040004010, 0xa000dec010014086,
++    0x0003000080963420, 0x0180300446000220, 0x18018c524d084640, 0x1020200c1442a100,
++    0x0000000a022c2000, 0x08090241ecc10110, 0x02080002120c8006, 0xc1a08040c8001000,
++    0x20400c200000c103, 0x0c100a14149a1424, 0x0400022052222001, 0xc098880010200014,
++    0x00219a4021402400, 0x19b2061882119006, 0xe000c12000500c12, 0x1200401300018a81,
++    0x0623000201800100, 0x0109006808204410, 0x201040a520502000, 0x2012840132006d02,
++    0x0000240400c10000, 0x8200084110800006, 0x0800540001000c08, 0x00040303000e0000,
++    0x0010001806c04026, 0x01a4aa0010018404, 0x8100552800000409, 0x000604820084240a,
++    0x420030004208a800, 0x2008e00408020070, 0x0708449128400000, 0x2025020c4020a011,
++    0x5000200018318004, 0x2410004042100818, 0x2408100200008084, 0x0014030004004188,
++    0x0000844006082280, 0x400a4050a0000e00, 0x0c22c10402500084, 0x5802180002052000,
++    0x9103008040700020, 0x0802840804000a48, 0x1180812041000208, 0x5c82308012002b80,
++    0x00ac001037ac4000, 0x8190802620002409, 0x0618080004400202, 0x350002400404808a,
++    0x0080020001008070, 0x4180820218000304, 0x1e04021300230000, 0x0000401184080102,
++    0x204001e000800220, 0x0000009010400304, 0x8000424260013000, 0x00202007c0a00908,
++    0x201520a001802820, 0x0800814d19202810, 0x0012040000014004, 0x304c800a001000ca,
++    0x0409040031820408, 0x801008c044200421, 0x0411800800001048, 0x00400c0844420290,
++    0xc040406000040060, 0x0015a003075a014c, 0x00310004800018ec, 0x4000430000610898,
++    0x0380046080001900, 0xa10c005801861204, 0x2008000020018206, 0x0100b00020210100,
++    0x011412000180070b, 0x860088000204e180, 0x0020114488140463, 0x04040004b0008122,
++    0x18c8000500483200, 0x3020800080a80210, 0x6000e01002060002, 0x084690021c008800,
++    0x0006280324002025, 0x10c1508001960001, 0x33000c00c2081000, 0x4800010081004008,
++    0x8210110c21580100, 0x3c18092040240032, 0x4810810005412003, 0x4028080008100098,
++    0x0000228324110108, 0x3830000808006400, 0x00804d320411c241, 0x0100041400000008,
++    0x3800400308040860, 0x0a20020380d04880, 0xc002800c20204000, 0x0200082869244000,
++    0x8019042200412400, 0x0002078424000040, 0x00c125140a00c050, 0x21164d0024401060,
++    0x4000000a0a201001, 0x0010080110000000, 0x428200018100a2c8, 0x1288008001080000,
++    0x000012414200100e, 0x0048802010040428, 0x0082601000200000, 0x00400011981a2860,
++    0xc31800a08c740287, 0x4041001840ca0180, 0x9089108900040514, 0x000860011081e100,
++    0x810001720c80410e, 0x2a1080d4c0002201, 0xe104020200104043, 0x054c029400830200,
++    0x40a0508000031044, 0x0209004080048c00, 0x81a2c50000e302c0, 0x00b88a2a10401822,
++    0x009100c0001880a0, 0x0036826411888190, 0x1000030109900800, 0xc800326328800d10,
++    0x0005b81c20200100, 0x01a08a00e0140480, 0x07000800f8880042, 0x0110c4100a140012,
++    0x0000030200002200, 0x8518c25002211828, 0x00000808084e1140, 0x4180021400083000,
++    0x0000180000540541, 0x280004c000800081, 0x1092921400412400, 0x0620892421000010,
++    0x1701020604090401, 0x3080020020861402, 0x000090a078108018, 0xc0c0168002760441,
++    0x0000c01008340822, 0x2220020000020000, 0x4060400120101000, 0x42311000f89c0408,
++    0x0316280188408004, 0x4001000089008204, 0x2081004400c08301, 0x020d020840820400,
++    0x01a0052200288004, 0x6970041623b089c2, 0x2816031045000020, 0x9900a200001a0074,
++    0x00c00024a480c172, 0x4104029330014280, 0x108008000800ae10, 0x21c96a0240000810,
++    0x2311121801000822, 0x0000c01800449408, 0x0404800030002080, 0x6002018202804401,
++    0xa000d81894102860, 0x0200100002048000, 0x2084262140807022, 0x0000008000c01440,
++    0x0401321c02031231, 0x6004000009400081, 0x0080829110109000, 0x0900d6580006c180,
++    0xc200215600201000, 0x008e000105002001, 0x02202b0816000844, 0x0a42300002880838,
++    0x00304814000a0c00, 0x300004080480b000, 0x4060c40000484420, 0x120c812120198442,
++    0x00900c8000812000, 0x3000202200120000, 0x008004a042100e8c, 0x040000e400009803,
++    0x8208010080041c1a, 0x491b00815108040c, 0x4020a28021000000, 0x0008001821608284,
++    0x080030a00280c400, 0x481824221a010000, 0x31906018008c1820, 0x411010040c040040,
++    0x0804200005219200, 0x0050100058841080, 0x0055018801900010, 0x100a020168188080,
++    0x8a54460490081000, 0x00040d9c410e2083, 0x4302263505088438, 0x870100520108e020,
++    0x104082e238100008, 0x104804898822250b, 0x3004c901180c28c0, 0x0401058081080005,
++    0x0002002040201101, 0x6a0e01c1140200a8, 0x4040408308800420, 0x5c80072408814080,
++    0x0046441000e0a020, 0x800030040412e090, 0x40080160c911a403, 0x8902200810180048,
++    0x0080040800011006, 0x040050112010cc10, 0x51000e01c800000c, 0xc402400400800800,
++    0x1060230882400204, 0x40ac40080190a1c0, 0x090120004a204200, 0x63c08544308a0360,
++    0x102a7200918240a0, 0x0485808009040522, 0x1880020002023121, 0x0823708a82201000,
++    0x084036084b001240, 0x000280800c040426, 0x0c08e0482201200c, 0x0020105044084540,
++    0x5808800988b01004, 0xc530008100c3f100, 0x02b7381045041905, 0x80932003180e8210,
++    0x1405030800620100, 0x2100dd2002092150, 0x400c040508058000, 0x0403813210208700,
++    0x010a398002802070, 0x4180c40033c0001b, 0x0400040410000004, 0x0800000072009400,
++    0x8811700200044200, 0x1084060c00802018, 0x60020808586e00c1, 0x0040030f03080a28,
++    0x0486cc50808380a0, 0x2041008c140c18a0, 0x2040010920005002, 0x92082008086c0008,
++    0x0a08080301020042, 0x1808000878100000, 0x1880a008024000f0, 0x0040044008401444,
++    0x0100c00420700080, 0x4003085054124122, 0x2b00080020000806, 0x000a440000200809,
++    0x4000822608000900, 0x00404000880291c2, 0x1080800500804021, 0x0ea800004c200028,
++    0x0082910080001045, 0xc0400808100008c0, 0x0602229400010804, 0x4c80000268200380,
++    0x6800c02804040106, 0x051300000404e08b, 0x00064001001004a0, 0x021484000840042c,
++    0x080010a018025010, 0x230c2840a0326000, 0x7000880041090010, 0x2408204000011000,
++    0x02d0840850110600, 0x0618140004000802, 0x0a003a00c000091a, 0x1100682002001200,
++    0x1020048402002000, 0x088020000000010a, 0x8000001006242122, 0x8084420200014021,
++    0x4004040104400200, 0x30c00800a4055004, 0x00050c4dc9808000, 0x2150030440198003,
++    0x00a50e8003400114, 0x0007c11180640020, 0x0014000042856000, 0x0000480000002c16,
++    0x0020000004008304, 0x6090081004000804, 0x0c032004004000c0, 0x0010804404000809,
++    0x0801420000000008, 0x0120000804001410, 0x1e0604800c016200, 0x801000c0000100d0,
++    0x0900202080098004, 0x0008090040200110, 0x2c40400001100201, 0x0014840480122102,
++    0x0010204413001024, 0x080304840d010042, 0x0742000182080044, 0x20084800a8284024,
++    0x000006c982100002, 0x008c040000538220, 0x0400000000290000, 0x2020200010000800,
++    0x0610060184010082, 0x4010421000000000, 0x44a00a001403040a, 0x40a1000001000080,
++    0x85025008004008c0, 0x03006028c0000000, 0x0618461400000500, 0x4000003024940824,
++    0x10d0004240b02a84, 0x9000006080002820, 0x0002010000240434, 0x2400010000000000,
++    0x6802840000000090, 0x4210022000e00601, 0x0100000000004013, 0x80100000200023a0,
++    0x002e04508e024030, 0x2214012022003800, 0x03600a200e008004, 0x2130000028001000,
++    0x1200000130042100, 0x00c1010811180000, 0x0200300000000074, 0x001042019506c000,
++    0x00a00800c0800000, 0x00000a40c1000000, 0x000240400000008a, 0x000040300c101010,
++    0x0004008000008000, 0x0205800004000430, 0x0006401380080004, 0x00220001c2080384,
++    0x0c40000000001a00, 0x708833830a010000, 0x0020108180488030, 0x8100000000582104,
++    0x0104010020045010, 0x8000000410800110, 0x0010010c01048004, 0x8200000000021211,
++    0x2802001120080280, 0x000f034000000401, 0x80000100000d0054, 0x8008008000804910,
++    0x08100082400aa0d0, 0x3401000440140100, 0x0201001101084a00, 0x8000203001802400,
++    0x0800014000804082, 0x00102000020110c2, 0x0280840022300402, 0x0000400008000080,
++    0x2004001402280c00, 0x002400a000280100, 0x5800010280500008, 0x2080100005010004,
++    0x0000041002000080, 0x200000c009080008, 0x800e000000160044, 0x0000020018000011,
++    0x0008084000000001, 0x8061080180000102, 0x0400010806000401, 0x2300000068700000,
++    0x1008022000000441, 0x00102c0400000200, 0x0218206000220120, 0x0040000040102200,
++    0x000200218200001c, 0x0588105400000006, 0x080004028aa40004, 0x0002008400850218,
++    0x808da00009082800, 0x140081080400c404, 0x00001028000c4002, 0x0100013c20082020,
++    0x0000044200102022, 0x10c4850002580100, 0x0002380009010000, 0x010084160000e000,
++    0x800010002040001c, 0x1000004022080400, 0x0002001040008200, 0x00c2104020087302,
++    0x0440444049000000, 0x0050800000208800, 0x106820000004800c, 0x120029d0a2800000,
++    0x0108100240640000, 0x561a042204002200, 0x0834400107000916, 0x0201412e00200612,
++    0x0304440040004000, 0x0600000401000080, 0x0000c060808c0001, 0x0600410108000d00,
++    0x0002041080040000, 0x40c00345000a1300, 0x080300002c003200, 0x0114201400008400,
++    0x0080020004800000, 0x0000408000400210, 0x1000080100004200, 0x510002000400a008,
++    0x8014001800081018, 0x0018002000100204, 0x3140013800100001, 0x0600200010080020,
++    0x8002200055000a02, 0xc4008288c0011500, 0x02008213880c0501, 0x0004002901100002,
++    0x60142800401004c1, 0x8084429060000084, 0x0000400005c00000, 0x8001102060000081,
++    0x0000090002004040, 0x8022182000660800, 0x0190120100020801, 0x8001010020008801,
++    0x0010000000000000, 0x800000080002020c, 0x0000000000001420, 0x00000100500e0000,
++    0x4044100000000000, 0x0000010002010002, 0x0200840208400020, 0x0002006204000024,
++    0x0002000082000000, 0x0000a1010c000800, 0x8040200200100000, 0x0040080000008000,
++    0x4800000006004004, 0x00204a0042002000, 0x03001004000a0102, 0x0000001000069000,
++    0x0002000000000001, 0x0000000000000108, 0x000000008b000000, 0x9020080028010000,
++    0x0000028100050000, 0x2008008000004021, 0x1000000000000200, 0x004200008002000c,
++    0x0100000200000080, 0x0000000090800004, 0x2000000040180600, 0x0022000080800800,
++    0x0000000088100400, 0x0062000400200000, 0x0000900004410028, 0x00004080c0000000,
++    0x0000000020000000, 0x0000000000000000, 0x00c0000000002000, 0x0000801400000805,
++    0x8003040000001006, 0x00c0000000000000, 0x0000021000000100, 0x0000001008020800,
++    0x0000400181002002, 0x0000008000009800, 0x0000400081100000, 0x0000000000040400,
++    0x00482020040000c0, 0x0002001010020400, 0x0040480000000810, 0x0000030408010000,
++    0x8042040001000403, 0x2100100020006001, 0x0000000002000004, 0x0401000002004800,
++    0x6000000200000100, 0x000000000a000034, 0x8000004000000000, 0x0002014041200000,
++    0x0008200080000000, 0x000c002200040040, 0x1081600000000000, 0x8000800000000200,
++    0x2800000210000002, 0x0008020001000800, 0x0000040008000c00, 0x0101000000808000,
++    0x8000200820420010, 0x6800000620070602, 0x0020400400000000, 0x0000000000202090,
++    0x040500000a400002, 0x800060906000a320, 0x0000000000001002, 0x0000060000002000,
++    0x0000000000008000, 0x2004008000000000, 0x0510040001010081, 0x00100100000c0024,
++    0x010019c022a40040, 0x4000080006000000, 0x8030000000000004, 0x0000001200000420,
++    0x0002018002004000, 0x6004040402000000, 0x0000004020000020, 0x1000020000000060,
++    0x00c040000100c101, 0x2010000042000000, 0x1000068000000008, 0x0000000080000288,
++    0x2000000000000001, 0x0000000008002801, 0x840080c000000000, 0x00000000c0200000,
++    0x0000000000000202, 0x0102a0c401000080, 0x0000000200082000, 0x4040010000000002,
++    0x0800000040000000, 0x1008000040000800, 0x0000200400010001, 0x8000000000020008,
++    0x0000000000001300, 0x0000010800000000, 0x0000003400100000, 0x0000000000080000,
++    0x00002002000c0001, 0x20005400000008a0, 0x4000208100902008, 0x0400040000000000,
++    0x0018002000200400, 0x0004000008020200, 0x0000000220000000, 0x00c0008000000000,
++    0x0012800000000000, 0x4000000000000000, 0x4008000000000001, 0x0004000400414000,
++    0x0000400002040008, 0x0000400080000000, 0x0008000000000100, 0x0400000000140000,
++    0x000c0000008000a0, 0x000000000c082020, 0x4802400000800004, 0x0000000400000200,
++    0x0000000082000000, 0x0000600000110000, 0x1000000804400000, 0x0000001004200000,
++    0x0080400000002004, 0x0100000000400000, 0x1000008005000000, 0x0000002002000000,
++    0x0000000000600000, 0x0000044000000000, 0x000210010e000000, 0x0050410008800140,
++    0x0000010020020002, 0x0000000000000002, 0x0000000100120040, 0x4100802000000010,
++    0x0000002001000000, 0x0000000000040000, 0x0900002004050000, 0x0080000000002800,
++    0x2000004006001400, 0x0000000030120001, 0x4402000000000000, 0x0000000810800280,
++    0x0000000100020800, 0x0000014000000040, 0x0000240000000000, 0x0000a00000360100,
++    0x0800000800002008, 0x8000800000400400, 0x0004000080000001, 0x0000200000280001,
++    0x2401080000240040, 0x0800008100800010, 0x0040800001000010, 0x0400040000000000,
++    0x0008301080080008, 0x0800000000000080, 0x0000000000301000, 0x0000804000020400,
++    0x0004000000041001, 0x4080000080008080, 0x0000000000208000, 0x00001000cc010000,
++    0x0000e00401014400, 0x0010080600000008, 0x0000200000180200, 0x4000000000002000,
++    0x1000260000000800, 0x0000004000000000, 0x0000884080008010, 0x00a0000000000180,
++    0x8000000000000000, 0x0000000000000000, 0x000001c000880000, 0x0002002000008008,
++    0x0000000000200101, 0x0000200000000000, 0x0088000064000000, 0x0420002010000000,
++    0x0000008200000200, 0x0001008088020006, 0x0000000002000000, 0x0d00100020000002,
++    0x3001080870000000, 0x0000404010000000, 0x000a800040000040, 0x0000020000001040,
++    0x0000000000020000, 0x0800040000004320, 0x0020004000062040, 0x4100000000001000,
++    0x0800000020000802, 0x0000080280004000, 0x0000020030080000, 0x000004100a000110,
++    0x2000000300000000, 0x0000010000030000, 0x1000010102400020, 0x0000200180020082,
++    0x0080000000421000, 0x2000040020000000, 0x0000004000000000, 0x0006040480008800,
++    0x080000000c020024, 0x0204098040040000, 0x4008080210004000, 0x0202484001000040,
++    0x0080070000600008, 0x0001400000c08001, 0x20a0000000120002, 0x0a00000000000002,
++    0x2800100000400020, 0x0000004000000840, 0x10008001a0000106, 0x0020000004000204,
++    0x1004000000000000, 0x2000200400000400, 0x8004002800c00900, 0x0081820000008000,
++    0x0210000020210000, 0x4208020000060010, 0x0060020000001000, 0x2000010004008014,
++    0x0000040000000006, 0x0000384000000000, 0x4044001082000000, 0x6000000000001000,
++    0x1008220008940010, 0xc000040000100082, 0x0004000040000000, 0x0000040010020000,
++    0x0080800200000000, 0x0000240002028040, 0x0000001005000400, 0x0d40000000001320,
++    0x0001000400400008, 0x0080090000000100, 0x4000010180040928, 0x0200600000000000,
++    0x00004501f1802000, 0x0000000000040000, 0xa0000000020c0001, 0x0000000101000005,
++    0x0200000010000002, 0x0860000000000800, 0x1620008080004028, 0x020810a000000000,
++    0x0100010000080000, 0x1800082000a00020, 0x0060004000200000, 0x0000820002004000,
++    0x041000001012002a, 0x0210000400028004, 0x0004001000000080, 0x0100001a20000002,
++    0x0040000020000000, 0x0000000008003000, 0x0000044000027000, 0x0000400000600810,
++    0x2000000400000040, 0x0000800000000000, 0x0100000000200000, 0x0002004880000140,
++    0x2000000300082200, 0x0200000010000100, 0x0000080020000030, 0xa000400800002304,
++    0x0080000000000800, 0x0000010a10001001, 0x0400624400000000, 0x0800080000000080,
++    0x0000000100000000, 0x0290b28000000000, 0x010000020000c001, 0x0001000000000000,
++    0x0000000000018000, 0x0400400000000001, 0x0080000000080000, 0x100a000028180000,
++    0x0120000820010200, 0x0020003002800000, 0x00010058004001a0, 0x0000000000000000,
++    0x90a000a0c0260348, 0x000024080200c100, 0x8240000000400800, 0x0000000020000001,
++    0x4840002000880100, 0x0000002008010000, 0x40000000c0024003, 0x0080500001000000,
++    0x1000000000000003, 0x8000a08010000000, 0x0000100200100121, 0x1000040000000012,
++    0x0000000020000080, 0x4a00000002000840, 0x0400000000040000, 0xa006045000000020,
++    0x6c00000000000000, 0x1100022140000020, 0x0008822000000402, 0x0000201248000048,
++    0x0090100000000000, 0x000c004885000000, 0x0040600000003080, 0x0400400802200000,
++    0x0180200002002000, 0x0010001000809020, 0x0800180000000000, 0x000100c020020100,
++    0x0000000000423006, 0x4000580000000200, 0x0000100000080080, 0x2c000a0200010800,
++    0x8000000000000000, 0x0010080848000000, 0x0006000100204000, 0x0200410100200000,
++    0x0140001006000200, 0x2002005012000400, 0x0010840400000400, 0x0040000000080030,
++    0x0100000002024400, 0x000000840000c012, 0x0000000080420040, 0x0080200000000000,
++    0x0600002000020000, 0x0020100000000100, 0x1004030000040040, 0x0000008000800000,
++    0x0002000000400012, 0x4808100000000200, 0x5000401010000100, 0x4008000042000000,
++    0x0001000200000200, 0x0014000001014000, 0x000004c022002010, 0x8010002803080800,
++    0x0001000600000800, 0x0600000010100000, 0x0001010000002008, 0x000000480a400000,
++    0x000000100000a000, 0x0002480104000008, 0x1400140084600000, 0x0021000000400000,
++    0x1005800002110004, 0x08200400d00c0000, 0x0800000014000040, 0x0080214000004100,
++    0x00002802a40000e0, 0x0000040000080800, 0x0000000380100005, 0x0530082c00000000,
++    0x0000000052084400, 0x001a006000000d04, 0x0000200420040000, 0x4000000040000208,
++    0x0300000841000140, 0x0004014018004480, 0x1000002000000000, 0x0180008000103000,
++    0x0080040060001120, 0x4540006000200400, 0x02e0000030004010, 0x0000040000010000,
++    0x000010d600010080, 0x0000a00118000001, 0x02d0000000098020, 0x0000080000006100,
++    0x0800000020400003, 0x1000008010048000, 0x2000000800860000, 0x122100a200000004,
++    0x0000100000018000, 0x0800020200000100, 0x4000980034003000, 0xc001000000000000,
++    0x0000002000000000, 0xa002004000000000, 0x0100000002000002, 0x1000000100400000,
++    0x0000040000020240, 0x0000000000000010, 0x6020800040074000, 0x0040600000402200,
++    0x4000000040000040, 0x005800000a000208, 0x0c00808000040000, 0x0000000015a00800,
++    0x8800040020000000, 0x00300a4001060101, 0x0008000000000000, 0x4020000020000000,
++    0x0340000000020248, 0x0080040000000042, 0x0018000140800000, 0x0800000000000011,
++    0x0380108000000000, 0x0020000013000000, 0x000048040014a000, 0x0200000209000140,
++    0x0000002114044000, 0x0000000010080100, 0xa000000200c00020, 0x1000d81040000001,
++    0x0000000108104401, 0x0000000024000044, 0x040084000004e001, 0x00c000000000000c,
++    0x0000000000000000, 0x02000014a2020101, 0x00000e0000400200, 0x0e012a0000000001,
++    0x0000000008094900, 0x0a00000000802002, 0x0401841000000008, 0x1000000260000000,
++    0x1800800004000200, 0x0000001100008400, 0x00001c000f000004, 0x0000000000810000,
++    0x0000100060800100, 0x5000000e00400410, 0x2200420004000010, 0x0080054020c00100,
++    0x870000210010a000, 0x0004060000001040, 0x0000080000000000, 0x1040000800110000,
++    0x0020000001500000, 0x0400200100001000, 0x0030800020000000, 0x0000000090010000,
++    0x0840000001000000, 0x0000064000100460, 0x0000030002000040, 0x0000000028002000,
++    0x100000000a0010a0, 0x202800002b000051, 0x0006219c0000c000, 0x0000800022040103,
++    0x0010000080080050, 0x0004004080000080, 0x120059fffffffffc, 0x0010014450100000,
++    0x4000080042000000, 0x0009402000000080, 0x0000000001000810, 0x0010040051200024,
++    0x0000000002000210, 0x0020004080001220, 0x0008000002010040, 0x6080000060001000,
++    0x0004009004084002, 0x2002000000016000, 0x1000520000000240, 0xfffffffffffffff8,
++    0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff,
++    0xffffffffffffffff, 0xffffffffffffffff, 0xffffffbffffffffe, 0xfdff7ffffffffdff,
++    0x7ffffff5ff7ff7ff, 0xfffffbffdfffffff, 0xfefdfffffff7ffff, 0xfdffffdfffffdfdf,
++    0xfffdfffffffefff7, 0xffffefffeffffffe, 0xf3fff7fff7fff7ef, 0xbf7defdfffbfdfff,
++    0xff7cff7fff73ffff, 0xffffff7ffffff7ff, 0xffff3fffffffffff, 0xffffb7fbf9f7fff9,
++    0xffffefbfffcffb7f, 0xffffdff375ffebef, 0xeffbfffb9eb7f6df, 0xfffbf7fffefdffff,
++    0xfbffbdefff7fffff, 0xf6f77d37f87f7fbf, 0xf7fffb5decdf79de, 0xff7fbefb9ff76f7d,
++    0x3b3777f7cf33ef9b, 0xf7ebbce7eddbf7db, 0xfbaccfffadd7ef6f, 0xd1cf43e78f37fedf,
++    0x754be5fbd59afebf, 0xfff5bad4d9f737bf, 0x7ebfaeee9a5f28f7, 0xdea9b4dacb7b1fb7,
++    0xd76256fa35be67e4, 0x5ae256ca858ffb7c, 0x413aca46f69a5deb, 0x87e8b9b3c6559af3,
++    0x7cfef47fefff1fec, 0xe3df33ffffffde29, 0xaf79d1d0cf95fff4, 0xef1ed3ffeb7f9d7b,
++    0x8dd73bd75eb7f3df, 0xc1fc7d3fc57f5fda, 0x240001fd046fffc5, 0x0001842008048068,
++    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
++    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
++    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
++    0x01fffe0000000000, 0xfffefff800000004, 0xffffffffffffffff, 0xdfffffffffffdfff,
++    0xffffdfffdfffffff, 0xfffeff7f7fdf77ff, 0xff7fe6dfffd7d7bf, 0xfffdd1dffbdf7eda,
++    0xfeff7bf36df7fbfa, 0xf7fedf75ecbff556, 0xfaf5fedffffa9fef, 0xfffffff7ffe7dfde,
++    0xe9f7bdfe76ffbf5f, 0xfb7a6ffedaef5eff, 0xf6e5ddf7df5effa7, 0xf7d7dffef95fbeff,
++    0xeb657ffffb4fbffe, 0x76f76abbe6effff5, 0x6ffffdfdebfefff4, 0x2c7b8bfefdfffbfd,
++    0x176fecef9fb5fe9f, 0x9c7ff3fffbfef6fe, 0xd5ffebf6edfcfefe, 0xbecfcb2ffde9fe9b,
++    0xf7af7ffbfdfdf536, 0xf0f3ff9efcdcfffd, 0x0fad6fef7fbfffcd, 0xffd76d1ffcaff9ff,
++    0x6ffbddfc6776737f, 0xfde5b97bdf7dffe3, 0xf72addfb7bbe784b, 0xd5ef9e72db77e777,
++    0xebbb9d1e7beefeda, 0xdcbdd6e467f19ff7, 0xcfcbe77da6fddeb6, 0xffffeedc9fb4f8df,
++    0x76c8eeffef7ef2db, 0x5fc8beed77eff777, 0xd27ffe5fb946fdf3, 0x1559ff64f53ff7bc,
++    0xcf6ba0dd099feb73, 0xf8dbff7ff75b75ee, 0xbf3b7fc6f6be69be, 0xcd355e58fc579f58,
++    0x9efbbcffabd9eab5, 0xef96f4f3ffcf9fff, 0xae7aecfe97feafd7, 0xfffe3fd10dfca67e,
++    0xee756bfed7c73b7f, 0xffeed0bdf4d77fde, 0x7fffff3eabaebf1e, 0x2a7f1fbdfb7ffffd,
++    0xca34f73e879fe73f, 0x1c83edd6d7f07927, 0xe4dd443efef753e4, 0xff5a95fee693ae35,
++    0xadaf93bea61db74f, 0xc15a082c7c3f5bf9, 0xda0e7b4aecec8bae, 0x3f3e79d28d1bbec1,
++    0xf6e5debfff99dfcd, 0xe6fade325f6757bf, 0xf7c37de80f7dfb87, 0xa2ffbdeedcf0dff7,
++    0x8f5848e7bdc6b1ad, 0xf29f77ea674cf52d, 0xf5b4bfde9a2a7a3e, 0xfee7323d77ad4e76,
++    0x6d9c2d365bffb6e5, 0x4898bee8bfdd76c2, 0xff13defdef04ed57, 0xdf755ef817ff3b4f,
++    0xe5fff3f2abf39a3f, 0xabfff6fc749a077b, 0xb738e9db379edfee, 0xae7fbb7f96b2f666,
++    0xd1bdff47efeb66cb, 0xfea707789dfff6d3, 0xf9fd57d86fa3f537, 0xd540bfefbbf5d00e,
++    0xbf8c4bf9d569b4e4, 0xb8c2bf6d6de5b051, 0x7b8ddfe62b3dee78, 0x0e747ddb7f9ab3bc,
++    0xe7f94ac6a7defebf, 0xf66237316e463cbd, 0x597a4915b2740fad, 0x1bf801dbf9ce2d9b,
++    0x116fdededaece45f, 0x9eb7ad7636f5526f, 0x51ff0b8dd2ddc4bf, 0xb3f6f8be7d87aa7d,
++    0xf63e5324adf2f5e7, 0xcf9e4dd79b4cd71a, 0x798c10d59f86ded8, 0x7d24a9bfa9ebc963,
++    0xb2ff32f9d501fa9f, 0x0bb34ee008fbc6de, 0xb6eaa2cf8afecd7a, 0x7cdcc118d2e9b30d,
++    0xbc20eeaed59f0e74, 0xb1f82ec665e5c5fc, 0xc496f9afd34cc00b, 0xe9acb063bbde65c8,
++    0x71abb422174a4dc1, 0x2eee53f1f8f30cae, 0x8101ffd79449f981, 0x6f5846f8f4c94a55,
++    0xb4ba2aa3b94ff947, 0xfaa8b0b25149d0d0, 0xfde9f1cc1cc792d9, 0x958c4f9393d3cd44,
++    0x0114b4ffcbfd3cc5, 0x6c4ea147379a1ef5, 0xbff618f21efe88b0, 0xafcc76a7d59eb2f7,
++    0xafcaccc2a7db01c8, 0xda73a42550fa4f6a, 0x7519dcfc4a863214, 0xae0b795c0bd7aee5,
++    0x9e4ed3b5cbf9f258, 0x87e29a0f6fe0d66b, 0x767343d789e3684e, 0x669584301160f66b,
++    0x763590ff537bb758, 0xfe7f5e37e3249a08, 0xbd042f3b7d93568a, 0xaab3ca5955873ef1,
++    0x3c312b12c1f6f872, 0xf57616678afa76b5, 0xb0b3702e7d28e851, 0x232b8bb93b9e4988,
++    0x4097af061475a721, 0x23d7aeb8cb650ffa, 0x4cc2b8c640405a65, 0x92bba190a2ccc39a,
++    0xe5ea8bc3c5a47be6, 0x3541bcd5ee38f10f, 0xa86430bd054f23d4, 0xa840c92b1ab8631c,
++    0x6200e7da35948d2e, 0xd79340cc45af1307, 0x25ef4cd017963828, 0xcc0856533b3f039f,
++    0x9e0e7707010659cb, 0x597ab871b6e3c3fb, 0xa679383b613187af, 0x6395c158fa525d5c,
++    0x1acb27b63e576a0f, 0x6731c1bc43cdb6dc, 0x998e4d14188db694, 0xea5aa1f9bd10c2c0,
++    0xfe4101d9974b6024, 0xe1454a543542dc56, 0xa84759a6211ce461, 0xbbf883c1c6e2c6dd,
++    0x7e8b008f92954b9e, 0x6c55d82ba2aa624b, 0x3cec0ea8a1204429, 0x6c219f949490c64a,
++    0x014b9f8cc045e455, 0x10f8aabe45f08283, 0xc488538224cc4aa1, 0x87496c403c10870d,
++    0x62077a7a5d4e370a, 0x212c35d99edc539d, 0xadc22c0d8863c297, 0x5aa9d25e51e20213,
++    0x0c2c05cbb23b4f27, 0xb151f1ab18e5212c, 0x18848060ca248039, 0x0c32c5ce34084496,
++    0x07230c2348c83462, 0x6e300af5c3832238, 0x8a1a1ac7a7814410, 0x078f3f6c0f822304,
++    0x6103e600e29b124e, 0x2c865830446834e2, 0x5a280ca7000586c9, 0x158929964344424c,
++    0xc09695a801cc1915, 0x18c8a91fe94814c2, 0x20bc11bde026d915, 0x8432615a8131a11b,
++    0x45011dee9a9f32c4, 0x48a25b13201d0a14, 0x2201188458cc1060, 0xc0a60c4c08610c04,
++    0xc1ec684f00314c4c, 0x820e039da2e09385, 0x11820481c49a7806, 0xc0461ece02420882,
++    0x9825d0c052026005, 0xe40ba2e3269cc030, 0x002a118e3105b60c, 0x089439662584018a,
++    0x6804022c4e06ab0c, 0x19a62014c8af0200, 0x6810c02a14608478, 0x9e1d3019f3b60e40,
++    0x0815490239624213, 0xe199654fe2c98eb3, 0x88752f9c6314c572, 0x2180715268404048,
++    0x01ee6bcba9ac61e2, 0x2343042345391064, 0x6c5088700402100d, 0x08511513a87807c1,
++    0xa912142d31519738, 0x634b6412202a25e0, 0x905213608b204430, 0xe030473c64161201,
++    0x82090a3f44025101, 0xca943048a8030491, 0x701cc120a030a818, 0x4ce7b0b143e5b810,
++    0x5c84400c0c5a1a9f, 0x258f30d50cf0dc33, 0x0705684228010c66, 0xe18d33ca4268f089,
++    0x1f0c1e038c8d5892, 0x7bb1ce5c0623cc79, 0xc1802a480cd1c984, 0x60607338032600da,
++    0x24900b0108216029, 0x40c38c4241054068, 0x0af189064873406c, 0x2110e09226d60511,
++    0x11c03b0014801264, 0x8201101001c00e00, 0x210f28c103ce0321, 0x080c0e4680ca26e0,
++    0xd72000a52120180c, 0xb1ca71b0c3c0a36d, 0x7daa640c04460108, 0xfc705550c2240671,
++    0x1087a189a0fa2109, 0x21fc035020000c17, 0x978680b867930190, 0x7403494094a2066f,
++    0x09597123b8e8842c, 0x382e7a1847c00640, 0x6c3006c91fa30034, 0x2060c2a900c44010,
++    0x81800600be183840, 0x61a7787009f84212, 0xc888890510340c0c, 0x0f7907820001ca02,
++    0x4800ca86a9c79c41, 0x100747c31c0ca2c6, 0xc048027a00301c42, 0x0c0208c8028686ac,
++    0x4939a008c0a00990, 0x81d05402428846a6, 0x07004023c1c1d05a, 0x50990289a250003e,
++    0x7a00c5ea1bb1b400, 0x002b76029090a384, 0x2531c706f08180cc, 0xb3c502240380f034,
++    0x074a01e10c026274, 0x0260281f1e2880ca, 0xea0c0c00a0108722, 0x5a1c1863d00b2500,
++    0x0a6dc0a0610dea04, 0x00a00743670c23c7, 0x3883c09a10380c7e, 0x460580a030b09948,
++    0x222e80079c05807c, 0x0723913c34028151, 0x0e04674061447b32, 0x400002c02039670b,
++    0x8c211a801400c185, 0x790204e221008402, 0x0e00b09460e20823, 0x91006283b5922305,
++    0x90e8d00823070943, 0x6207338100790506, 0x190408b4c61b0345, 0x002d010688b45ce6,
++    0xc0003000c61c7718, 0x314026059128c9ad, 0xa0c8199b068e1cc6, 0xb11a0c04103b117f,
++    0x400850c043f881a4, 0xc11084850e075120, 0x020d91449c2a4000, 0x040401c938359803,
++    0x061a409181c3007e, 0x7078044d3cc03802, 0x3c0726d991e06008, 0x398391e218043c08,
++    0x025f0c000f830418, 0xc1c88826186e200f, 0x0450270039b00c1a, 0xa0968fc39381510f,
++    0x303f53c819a1f305, 0x29204184c470190d, 0x8819684044941e23, 0x11c073c0a703c00c,
++    0x6ee090181a80205c, 0x0010d0f80004b384, 0xe68115b47c012020, 0xd86f81807842f958,
++    0x322d0200a80afc43, 0x1cc0c08222001820, 0x0b247418187c4020, 0xc1aca053281684fc,
++    0x40470483a8c00a23, 0x49239e01200d386c, 0x10383380f2424ad6, 0x07851d0060000f10,
++    0x411cc19c51a19036, 0x2800641f889210f5, 0x2714de1a0420ac36, 0x23c40034030280c0,
++    0x4835010121018040, 0xa2080c40f8550c38, 0xf01a150430088bc0, 0xf1142848193d0a00,
++    0x850300700a201300, 0x005080662e75063c, 0x923806001f03ac3c, 0x0210fec0a25e0194,
++    0xd000806730916022, 0x1c14018278900341, 0x0c0c1f1438005826, 0x08442c07c2a05d06,
++    0x407d0125f8429442, 0x8388019f00201e08, 0xaa020d18101f61ac, 0x087a41062c1006a1,
++    0x212188518007af83, 0x1f00c1a1042d4056, 0x608f80a140c7c734, 0x1081d47a04114709,
++    0xc184b0723a1060f0, 0x060072002920e907, 0x3053b069e0291e64, 0xf5070539002c3c11,
++    0x17c101f388b00e00, 0x02131051d090be94, 0x0a25123b009fc35a, 0xe1601d30202e004f,
++    0x6c0001d20b10b0a7, 0xbc187d58720004c0, 0x7f9c300380011e10, 0x0988b41c901e21e0,
++    0x4c00c00515a01078, 0x90bc3f2207150801, 0x48420d430e06605e, 0x0380205e1800ca15,
++    0x820bdc03044c4306, 0x18f27c10b2808404, 0x38b31039603f0928, 0x2700228310011c30,
++    0x1e03f842d40d0814, 0x24001f04c6201da0, 0x80104185f0040780, 0x491f48390705e003,
++    0x2ca23883640f6501, 0x10202060210804c2, 0xa4a6106884690058, 0xc00921e01e001e29,
++    0xc330301c04038c00, 0x87aa00195003102f, 0x140a0160c6122283, 0x400c041416004c8c,
++    0xaa0b0c1039011389, 0x00405a006a0e5021, 0x3d07c017c0c2a800, 0xaa046002e01040c0,
++    0x80203c40e005a203, 0x34f402e89e0184f9, 0x00e9e1598106740e, 0xcb71ad0080601cc4,
++    0x5f10087e1760089a, 0x210283f0201bc480, 0xc3a91720e00643e8, 0xc0d00e1203103002,
++    0xc403800f07c07c12, 0x3022ee2300c11175, 0x39d6e07f03e50848, 0x904346fb2430e207,
++    0xe0d913e033f07407, 0x1842200002003c10, 0x7b2c210024100f41, 0x02424950afe01000,
++    0x0e0007240208b143, 0xd003896243102fb8, 0x281808b118980513, 0x1364104c0600200e,
++    0xac0c290084b04088, 0x41c0941ea0680201, 0xe0401e2d100de04a, 0x013a01f90c025f45,
++    0x01e4239407003402, 0x081b30c30c1a000d, 0x730a501044000039, 0x031b9030001c1908,
++    0x00c0c08e41d07c00, 0x5a06e00103300028, 0x11da0720144068c0, 0x0f81060286431551,
++    0xd100c87e905a9248, 0x0b60607fe0010880, 0x002031fea0040920, 0x0c3c429900e88003,
++    0x18384e65927528e0, 0xf091a00be8006000, 0x013ee0604000e198, 0x0802f048002f604e,
++    0x1e421e20b9cf0c00, 0x430c6440600404d8, 0x828110b01a3d0196, 0x0008a33001c01507,
++    0x20204310007300c0, 0x2c4ff940824cb104, 0x082964a0008d8000, 0x91c84ac540030d03,
++    0x28d3c60180c6a458, 0x341d4e3601e0880c, 0x18420402039e180c, 0x39a076003eea0769,
++    0x1101a0ec0904c840, 0x8825a031146d01fb, 0x10417c21e44f1107, 0x034c1214060e2a94,
++    0x29003901000881f8, 0x0008ee80ac0ca803, 0x0089203800802891, 0x901d20780790003e,
++    0x0140c7042c421c67, 0x00240ac3080e23d0, 0x4018c0c43b881e04, 0x2c32001c144017f1,
++    0xd1f4009001806790, 0xa8839802f44f1007, 0x24717d8018462062, 0x0008e81fe2672c80,
++    0x1a40618100c4cf40, 0xc181a44f40a13c24, 0x1a2c1a0b4881a0c0, 0x77241ca26903bb06,
++    0xe401fd8030440d44, 0x200580e990c4843f, 0xe2518401241e9008, 0x1e6092803c107003,
++    0x0d99dd01ec800140, 0xed901900a84400e0, 0x40c13501003830d1, 0x61f207561403d0e1,
++    0x437050c08230c079, 0xd79103008fa2162d, 0x048180030030f000, 0x412188019a87a7d0,
++    0x142207806003081c, 0x800000008b08043c, 0x6820a1805e48e101, 0x7603f320c2041008,
++    0xc0f401eb13e60140, 0x80b48076d0019030, 0x80c20809f8040060, 0x024417d800d002c8,
++    0xc0034838200087b4, 0x5cc8342101040c84, 0x9398580440000330, 0x60101607d00fc300,
++    0x80215100c101f204, 0x3c000711007fdc17, 0xb42405f5808400b4, 0xaa003c0108b13020,
++    0x06244801e7a29cc8, 0xec60034014018d80, 0x2064a39bc0090801, 0x019401f2300c127e,
++    0xe8107a4001c027a2, 0xc03c007e8a90fc09, 0x58829100c81fba05, 0xf52190d000722001,
++    0x06a90450dc94300d, 0x08063d2a0d222240, 0x334000fa0021e104, 0x0069012b190f12a8,
++    0xc041a20fb4416848, 0x05c101e800073141, 0x809c07a02017e081, 0x3c009830c190e800,
++    0x1e0005d101c4e412, 0xec4300a10f807c00, 0x805a281e4160d441, 0x4001a3c170201b29,
++    0x330b68060515e221, 0x00740133b805c828, 0x013a0007513038d0, 0x1020d34007c03520,
++    0x24203f8080410001, 0x90008107c002201e, 0x01cec79106ce0403, 0xe080fa9041031034,
++    0x3c8502000247c205, 0x80640a0224693840, 0x10783083a0006180, 0x1c341fd80107090a,
++    0x9f82b91df261202e, 0xe58060c400003000, 0x4411e061c01f68a1, 0x6200f0d227f10842,
++    0xb64e0031455180af, 0x10069016a000e006, 0xd443d00018078910, 0x41f849811001000d,
++    0x00201f4023c30030, 0x7a0044801781105d, 0x00c8001f00111f00, 0x101c00e188600ead,
++    0x00a046081ef40008, 0x180fc0a1c0113821, 0x1880e0210ec027c5, 0x03e70a805004162d,
++    0x219f000300511700, 0x04024ce818301870, 0x1121e00140201990, 0x00f65000915c1964,
++    0x11f7c6cc060087a4, 0x221fa00130041c44, 0x2832460b23d80059, 0xd00211714c85fc80,
++    0xea8522c08ad04027, 0x0fd0000e2108480f, 0x14005c8003e20908, 0x000ed04207d900f8,
++    0xa00381a00d00524c, 0x2091e22017802009, 0x4c28907eaa01c419, 0x160451c04400d180,
++    0xfc00c57420400d12, 0xc118a03a000b6900, 0xdc0106fc340fa000, 0x40018b405fd52280,
++    0x40097a250bc4203c, 0x03a611d04017011a, 0x81001e601c40d500, 0x06744380ae400078,
++    0x0392428c1900ba02, 0x30a0400400026400, 0x403a45248c25444c, 0x2141e3981d561e2d,
++    0xa01982847128803e, 0x3e10e0503e100534, 0x7004500201b1009f, 0x8002e607800b4001,
++    0x30418000607200a6, 0x081f130c06300001, 0x247c21007e053510, 0x00be6000f6822038,
++    0x08030c49045c4015, 0x31143a0001326781, 0xd100915ec8024602, 0x5c0596a01f00000f,
++    0x0607fe1408400818, 0xc8a8056e438c001e, 0x4c850001f8820200, 0xa38000000000b040,
++    0x0ca2003e43f13310, 0xea40036900c00304, 0x1261f31bcbca8050, 0xca023e54212081fc,
++    0x03e00ad0ff282606, 0x08cc1070080e2400, 0x4600781607e8028f, 0x3c009d40a047900e,
++    0x020400314c203812, 0x22833515860ac206, 0xed20ee201f200179, 0x9107f80800778003,
++    0x8790813654000f78, 0xc402060300e004e4, 0x12b12011eb808b70, 0x2a480fdd84473024,
++    0x04a7640001c05050, 0x08833001a103a3c0, 0x8890038882850007, 0x4e800403dd4d4c00,
++    0x30a30f4881ffad40, 0x07d42043cfc003e0, 0x1080ff0805fa2010, 0x1f819000c0007810,
++    0x2060a71030079280, 0x0ca046f12087c040, 0x488fea3c004e0004, 0x83f500802e274798,
++    0xbd2019d2813e0012, 0x00f92b89f200e405, 0xb003fce26413dc12, 0x03f400018ea49f00,
++    0x4f0000388d0c6188, 0x25002520e0e06001, 0x02e8850836e803fa, 0x5ee059140045e0c8,
++    0x0c40216000e6211c, 0xeaa0842b00003fbc, 0x4800581420ee8201, 0xa682277f0194a074,
++    0xc1efb04003e32504, 0xbc10001b800fe023, 0xe280220077908200, 0x003bf1400b05083f,
++    0x20c07a600010fc42, 0x64c11107d84004f0, 0xe0a0484327008008, 0x1ec2a407d4110181,
++    0xa806b008a0e10300, 0x48195e2403007600, 0x0a022642022f82d0, 0x01d8d0120ba14c00,
++    0x0710000601502640, 0x0a06e8013da04e40, 0x8c0000a00007e403, 0x18003d26a413fc2b,
++    0xf400a13790097c40, 0xc081ee8007cc6a07, 0x2943800000f82480, 0x007d2c2009f8c014,
++    0x001ec21602852e51, 0x4101d6100400f8e2, 0x48f85611e1300e11, 0x9780003840f8106c,
++    0x904873c024003201, 0x08a0a2c301a9d424, 0x85020c80041fcd25, 0x90000d40a010fe60,
++    0x271611041e2a000f, 0x78482810ec01aba9, 0x3e0284807f21a700, 0x0781004203e20c60,
++    0x0001e280043e0100, 0x048803788b01d0ec, 0x08c40d10080000b2, 0x000949e70001f096,
++    0x0023e248080224bd, 0x80007f978c0c0e06, 0x0182003d10908000, 0xf0810005eca41034,
++    0x040000003c200003, 0xbe260407fe414828, 0x1403401501e18242, 0x16802501f7900070,
++    0x0126400c0bf00830, 0x0bf670087f430288, 0x6d268460aa722921, 0x1d0944821b6d0020,
++    0x00f1541903a8400b, 0x762008046ca0b280, 0x040e401404c97108, 0x0b80905e90203752,
++    0x00f80460075ac003, 0x044003081fc12000, 0x2200bc444109701a, 0x1880aa04000f9008,
++    0x20c0a00003410008, 0x40018840028ac340, 0x8080000e06d00111, 0xc102250ff29400e2,
++    0x124000d903f80047, 0xb8085fb0500501f4, 0x87a805f50a00a1e5, 0x8f81087040050504,
++    0x801fb3e288000684, 0x0000a1f02091d7e1, 0x4b08400a405000e3, 0x100021f1d220076e,
++    0x09800000c400c443, 0xe0130107b820003b, 0x500c00030040050b, 0x60e4807c18549038,
++    0xf0100a07c48100fe, 0xa1f12a0038280005, 0x30cf008007281212, 0x94c201f48080014b,
++    0x094043ea48208007, 0x988118f12c0a48f9, 0x1a24323a8d10a248, 0xa24402214b20eb40,
++    0x00042c00f8040641, 0x808001300220003c, 0x9817800000dc1010, 0x09087c5811009e01,
++    0x01a40540207f702c, 0x07f9560818003212, 0x5e401a8078063060, 0x031c00840fe00000,
++    0xd93020e1c2a0a3db, 0x06a14110d9182003, 0x6800800f002223fa, 0x0920c4200000f238,
++    0x01000f01901101f9, 0xc4f124010046e8a1, 0x2c08008003101485, 0x4012004781300450,
++    0x8020200f40c9406c, 0x0210014140602e00, 0x633105f014000871, 0x08800201f4610007,
++    0x400205c6b2900027, 0x5e020102808fc148, 0x240007a650908003, 0x0000310a880c101b,
++    0x0904ca0000ef84a0, 0xfa6ac084035e0500, 0xd821e69007426300, 0x00023c88b0010a9f,
++    0x003b942c80500f01, 0x1e41287008f23103, 0x0ee8000064960080, 0x3c920801108870a8,
++    0xf9438307f0404000, 0x850002a1204070ff, 0x22035820002d100c, 0x80620104007c0801,
++    0x027a000057800860, 0xc349638005c26c05, 0x0a6005901c20000d, 0x0120fd0a05c03e15,
++    0x2003e511907820d1, 0x003dc28e41028323, 0x8810004123008a10, 0x3f40260180040003,
++    0x570d020c60000800, 0x07e303cb0082005f, 0x400606c41b405c00, 0x00d041f844d48009,
++    0x003f00a00b003824, 0x036078340483c1e4, 0x64c6001a20400801, 0x0008176c0c0801f4,
++    0x000117eaa180fe9f, 0xffffef0411118058, 0x02ffffffffffffff, 0x819fc201c9e6742f,
++    0xc0562e4d72708d14, 0x8c3c459322602689, 0x2b8a00654d302050, 0x06504003084800a0,
++    0x1d0000008008c060, 0x200400042411a015, 0x2880010100200b04, 0x0400c907018a4904,
++    0x0040200010002000, 0x0000000001800021, 0x0088042844200000, 0x0002000310050418,
++    0x000800000100000a, 0x4000001001010020, 0x0008004000000000, 0x000400010080020a,
++    0x4500002000088000, 0xffffc00004000000, 0xffffffffffffffff, 0xffffffffffffffff,
++    0xffffffffffffffff, 0xffffffffffffffff, 0xffe7fffffbffffff, 0xffffffffffefffdf,
++    0xfffffeffffffffff, 0xfffefbffbff7ffff, 0xffe7e71fcdfff7df, 0x7fde7fffdadfff6f,
++    0xfb7b7fbffbf73bff, 0xdffff7ff7af77de7, 0xdfbe2dfff9afd9f9, 0xfefef1ffb4fffb7d,
++    0x7f7fe97f5fe7feeb, 0xaf7eb7f7ffdf7fbd, 0xd73ffd8a97ef75ff, 0x6f1faaefedb39fed,
++    0xfcfffffa792f27e6, 0x76ff5bdf6f7b6fea, 0xbb73ceef4db7f02b, 0xedcb7cf6c7da2eae,
++    0x15bcf7a1ecd5df5f, 0xc9e7febffd7eee57, 0xff4fffdd9799fb6e, 0x47667bdc3ffdfddd,
++    0x9f5b377eef9f87be, 0x020200001140057f,
++};
++
++/// Original Patch 0032 `inkling2-mini-hot-r2.json` bitmap (`TF_INKLING2_HOTVOCAB_V1=1` rollback).
++pub const words_v1 = [3126]u64{
+     0xffffffffffffffff, 0x4dcf52fb7fffffff, 0x8000000020000be0, 0x2ef8f5e7d0000061,
+     0xfeff73be5fffffff, 0x0fffffffef3fdefd, 0x0000000000c02387, 0x1000001c00000010,
+     0x00000001c0000000, 0x001c000000007800, 0x006000000f000000, 0x86080e000e005e00,
+@@ -787,3 +1676,120 @@ pub const words = [3126]u64{
+     0x130f02294406c100, 0x09812214c6bec883, 0x0c0bd0100388a002, 0x05133a8010e16899,
+     0x1851211e80084200, 0x0002000000000552,
+ };
++
++/// Default hot-vocabulary bitmap alias (`hot_vocab_64k_v2`).
++pub const words = words_v2;
++
++test "mini_hotvocab: v2 bitmap exact 65536 sorted unique IDs, specials, and SHA-256" {
++    const t = std.testing;
++    const ids = try unpackBitmap(t.allocator, &words_v2, vocab);
++    defer t.allocator.free(ids);
++    try t.expectEqual(@as(usize, count), ids.len);
++    for (1..ids.len) |i| try t.expect(ids[i] > ids[i - 1]);
++    try t.expectEqual(@as(u32, 0), ids[0]);
++    try t.expectEqual(@as(u32, 200057), ids[ids.len - 1]);
++
++    // All 15 active special/EOS/control IDs must be present; MASK 200056 must be absent.
++    const forced = [_]u32{ 199999, 200000, 200001, 200002, 200003, 200004, 200005, 200006, 200008, 200010, 200022, 200024, 200028, 200049, 200057 };
++    for (forced) |sid| {
++        try t.expect(std.sort.binarySearch(u32, ids, sid, struct {
++            fn cmp(ctx: u32, item: u32) std.math.Order {
++                return std.math.order(ctx, item);
++            }
++        }.cmp) != null);
++    }
++    try t.expect(std.sort.binarySearch(u32, ids, @as(u32, 200056), struct {
++        fn cmp(ctx: u32, item: u32) std.math.Order {
++            return std.math.order(ctx, item);
++        }
++    }.cmp) == null);
++
++    // The sorted little-endian u32 ids of hot_vocab_64k_v2.json, packed as a bitmap: the SHA-256 of that id list.
++    var h = std.crypto.hash.sha2.Sha256.init(.{});
++    for (ids) |id| {
++        var buf: [4]u8 = undefined;
++        std.mem.writeInt(u32, &buf, id, .little);
++        h.update(&buf);
++    }
++    var digest: [32]u8 = undefined;
++    h.final(&digest);
++    const hex = std.fmt.bytesToHex(digest, .lower);
++    try t.expectEqualStrings("f78017bb58fff34224211d387ae019add0e91fe34aa62c6623919d29cf07e454", &hex);
++}
++
++test "mini_hotvocab: v1 rollback bitmap exact 65536 sorted unique IDs and v1/v2 delta" {
++    const t = std.testing;
++    const ids_v1 = try unpackBitmap(t.allocator, &words_v1, vocab);
++    defer t.allocator.free(ids_v1);
++    const ids_v2 = try unpackBitmap(t.allocator, &words_v2, vocab);
++    defer t.allocator.free(ids_v2);
++    try t.expectEqual(@as(usize, count), ids_v1.len);
++    for (1..ids_v1.len) |i| try t.expect(ids_v1[i] > ids_v1[i - 1]);
++
++    var h = std.crypto.hash.sha2.Sha256.init(.{});
++    for (ids_v1) |id| {
++        var buf: [4]u8 = undefined;
++        std.mem.writeInt(u32, &buf, id, .little);
++        h.update(&buf);
++    }
++    var digest: [32]u8 = undefined;
++    h.final(&digest);
++    const hex = std.fmt.bytesToHex(digest, .lower);
++    try t.expectEqualStrings("2d9121ee756abca4b59a4d0ce46150f8e8c4bea63476f3e1d260c7097e7d2060", &hex);
++
++    var overlap: usize = 0;
++    for (words_v1, words_v2) |w1, w2| overlap += @popCount(w1 & w2);
++    try t.expectEqual(@as(usize, 44956), overlap);
++    try t.expectEqual(@as(usize, 20580), count - overlap);
++}
++
++test "mini_hotvocab: resolveSource precedence (v1 rollback > file > v2)" {
++    const t = std.testing;
++    try t.expect(resolveSource(null, null) == .v2);
++    try t.expect(resolveSource("0", null) == .v2);
++    try t.expect(resolveSource("", "") == .v2);
++    try t.expect(resolveSource("1", null) == .v1);
++    try t.expect(resolveSource("true", "") == .v1);
++    // Emergency V1 rollback MUST override even a broken TF_INKLING2_HOTVOCAB_FILE path
++    try t.expect(resolveSource("1", "broken.json") == .v1);
++    switch (resolveSource(null, "custom.json")) {
++        .file => |p| try t.expectEqualStrings("custom.json", p),
++        else => return error.TestUnexpectedResult,
++    }
++    switch (resolveSource("0", "custom.json")) {
++        .file => |p| try t.expectEqualStrings("custom.json", p),
++        else => return error.TestUnexpectedResult,
++    }
++    // resolveIds routes v1 vs v2 cleanly
++    const v2_ids = try resolveIds(t.allocator, t.io, vocab, null, null);
++    defer t.allocator.free(v2_ids);
++    const v1_ids = try resolveIds(t.allocator, t.io, vocab, "1", null);
++    defer t.allocator.free(v1_ids);
++    try t.expectEqual(@as(usize, count), v2_ids.len);
++    try t.expectEqual(@as(usize, count), v1_ids.len);
++    try t.expect(!std.mem.eql(u32, v1_ids, v2_ids));
++}
++
++test "mini_hotvocab: parseJsonIds accepts object and array, sorts ascending, rejects invalid inputs" {
++    const t = std.testing;
++    // Object form (matches hot_vocab_64k_v2.json schema, extra metadata ignored)
++    const obj_ids = try parseJsonIds(t.allocator, "{\"vocab_size\": 4, \"token_ids\": [200006, 5, 200004, 0]}", vocab, 4);
++    defer t.allocator.free(obj_ids);
++    try t.expectEqualSlices(u32, &.{ 0, 5, 200004, 200006 }, obj_ids);
++
++    // Bare array form
++    const arr_ids = try parseJsonIds(t.allocator, "[42, 7, 199999]", vocab, 3);
++    defer t.allocator.free(arr_ids);
++    try t.expectEqualSlices(u32, &.{ 7, 42, 199999 }, arr_ids);
++
++    // Reject duplicates, out-of-range, negative, wrong length, and malformed JSON
++    try t.expectError(error.UnsupportedDFlash2Config, parseJsonIds(t.allocator, "[1, 2, 2]", vocab, 3));
++    try t.expectError(error.UnsupportedDFlash2Config, parseJsonIds(t.allocator, "[0, 200058]", vocab, 2));
++    try t.expectError(error.UnsupportedDFlash2Config, parseJsonIds(t.allocator, "[-1, 2]", vocab, 2));
++    try t.expectError(error.UnsupportedDFlash2Config, parseJsonIds(t.allocator, "[0, 1]", vocab, 3));
++    try t.expectError(error.UnsupportedDFlash2Config, parseJsonIds(t.allocator, "{\"wrong\": [0, 1]}", vocab, 2));
++    try t.expectError(error.UnsupportedDFlash2Config, parseJsonIds(t.allocator, "not-json", vocab, 2));
++
++    // Missing file override returns DFlash2MissingFile
++    try t.expectError(error.DFlash2MissingFile, loadIdsFromFile(t.allocator, t.io, "/nonexistent/tf_hotvocab_missing.json", vocab));
++}
+-- 
+2.54.0 (Apple Git-157)
+

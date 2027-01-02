@@ -187,10 +187,20 @@ done
 if [[ "$DFLASH2" == 1 ]]; then
   [[ -s "$DRAFTER_DIR/$DRAFTER_NAME" && -s "$DRAFTER_DIR/config.json" ]] ||
     die "$DRAFTER_DIR holds no DFlash2 draft model (config.json, $DRAFTER_NAME): scripts/fetch.sh drafter, set DRAFTER_DIR, or DRAFTER=dspark"
-  python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1])); d=c.get("dflash_config") or sys.exit("no dflash_config");
+  if [[ "$DRAFTER" == temet ]]; then
+    [[ -s "$DRAFTER_DIR/$TEMET_HOTVOCAB_NAME" ]] || die "$DRAFTER_DIR holds no Temet draft model (config.json, $TEMET_HOTVOCAB_NAME, $DRAFTER_NAME): scripts/fetch.sh drafter or set DRAFTER_DIR"
+    python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1])); d=c.get("dflash_config") or sys.exit("no dflash_config");
+sys.exit(0 if c.get("architecture")=="SemiARBlockCausalDFlash2" and c.get("num_hidden_layers")==5 and c.get("hidden_size")==2304
+  and c.get("intermediate_size")==6912 and d.get("target_layer_ids")==[5,23,41,48] and d.get("mini_block_size")==8
+  else "not the Inkling-2-Mini Temet DFlash2 draft")' "$DRAFTER_DIR/config.json" ||
+      die "$DRAFTER_DIR/config.json is not plotarmordev/Temet-Inkling-2-Mini's"
+    log "Temet draft OK: $DRAFTER_DIR ($DRAFTER_REPO@${DRAFTER_REV:0:12})"
+  else
+    python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1])); d=c.get("dflash_config") or sys.exit("no dflash_config");
 sys.exit(0 if d.get("target_layer_ids")==[5,23,41,48] and d.get("block_size")==8 else "not the Inkling-2-Mini DFlash2 draft")' "$DRAFTER_DIR/config.json" ||
-    die "$DRAFTER_DIR/config.json is not incoai/Inkling-2-Mini-DFlash2's"
-  log "DFlash2 draft OK: $DRAFTER_DIR ($DRAFTER_REPO@${DRAFTER_REV:0:12})"
+      die "$DRAFTER_DIR/config.json is not incoai/Inkling-2-Mini-DFlash2's"
+    log "DFlash2 draft OK: $DRAFTER_DIR ($DRAFTER_REPO@${DRAFTER_REV:0:12})"
+  fi
 fi
 stamp=$(weights_stamp)
 if [[ $REHASH -eq 0 && "$(cat "$VERIFIED_MARKER" 2>/dev/null)" == "$stamp" ]]; then
@@ -204,9 +214,15 @@ else
   if [[ "$DFLASH2" == 1 ]]; then
     got=$(sha256sum "$DRAFTER_DIR/$DRAFTER_NAME" | cut -d' ' -f1)
     [[ "$got" == "$DRAFTER_SHA256" ]] || die "$DRAFTER_DIR/$DRAFTER_NAME SHA-256 is $got, not $DRAFTER_SHA256 ($DRAFTER_REPO@${DRAFTER_REV:0:12})"
+    if [[ "$DRAFTER" == temet ]]; then
+      for f in "config.json:$TEMET_CONFIG_SHA256" "$TEMET_HOTVOCAB_NAME:$TEMET_HOTVOCAB_SHA256"; do
+        got=$(sha256sum "$DRAFTER_DIR/${f%%:*}" | cut -d' ' -f1)
+        [[ "$got" == "${f##*:}" ]] || die "$DRAFTER_DIR/${f%%:*} SHA-256 is $got, not ${f##*:} ($DRAFTER_REPO)"
+      done
+    fi
   fi
   printf '%s' "$stamp" > "$VERIFIED_MARKER"
-  log "SHA-256 OK: target shard ${SHARD_SHA256:0:12}, MTP ${MTP_SHA256:0:12}$( [[ "$DFLASH2" == 1 ]] && echo ", DFlash2 ${DRAFTER_SHA256:0:12}")"
+  log "SHA-256 OK: target shard ${SHARD_SHA256:0:12}, MTP ${MTP_SHA256:0:12}$( [[ "$DFLASH2" == 1 ]] && echo ", draft ${DRAFTER_SHA256:0:12}")"
 fi
 prepared_state > "$PREPARED_MARKER"
 log "Done. Start the server with ./start.sh (port $PORT)."
